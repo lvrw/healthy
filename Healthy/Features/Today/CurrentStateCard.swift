@@ -9,6 +9,9 @@ struct CurrentStateCard: View {
     /// 详情页按入口过滤：HRV 页只留「此刻状态 + 心率」，压力页只留「此刻压力 + 心率」。
     var mode: DayDetailMode = .hrv
 
+    /// P1-9：26pt 落在档位空档，用 @ScaledMetric 等比保留（原 AppType.display(26)）。
+    @ScaledMetric(relativeTo: .title2) private var metricValueSize: CGFloat = 26
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
@@ -99,7 +102,7 @@ struct CurrentStateCard: View {
     private func metric(title: String, value: String, caption: String? = nil, tint: Color) -> some View {
         VStack(spacing: 2) {
             Text(value)
-                .font(AppType.display(26))
+                .font(.system(size: metricValueSize, weight: .bold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(tint)
                 .contentTransition(.numericText())

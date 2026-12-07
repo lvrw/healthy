@@ -8,6 +8,8 @@ struct IntakeRecordListView: View {
     let entries: [IntakeEntry]
     let notice: String?
     let onDelete: (IntakeEntry) -> Void
+    /// 新增入口回调：由详情页提供时显示「新增」按钮（打卡页自身的记录列表传 nil，避免自套一层）。
+    var onAdd: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
 
@@ -69,7 +71,8 @@ struct IntakeRecordListView: View {
                         Text("记录来自健康 App（手动录入、第三方 App、Apple Watch）以及本 App 打卡；两侧按同步 ID 去重，不会重复计数。外部记录由健康 App 管理，本页不能删除。")
                         if let notice {
                             Text(notice)
-                                .foregroundStyle(.orange)
+                                // T3：行内警示统一 orangeText（不加底），与行动页「已跳过」同表达。
+                                .foregroundStyle(AppPalette.orangeText)
                         }
                     }
                 }
@@ -77,6 +80,13 @@ struct IntakeRecordListView: View {
             .navigationTitle("当日记录")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if let onAdd {
+                        Button(action: onAdd) {
+                            Label("新增", systemImage: "plus")
+                        }
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }

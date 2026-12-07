@@ -61,11 +61,22 @@ final class AppEnvironment: ObservableObject {
 
     /// 补写小组件点击时未成功写入 HealthKit 的请求（扩展未授权时的兜底）。
     /// 使用同一个 syncIdentifier，HealthKit 会合并重复样本，不会重复计数。
+    /// 只在写入成功后按 id 从队列移除；失败则保留该 id，等待下次 refresh / 启动重试，绝不丢数据。
     private func drainPendingWater() async {
-        let ids = WaterShared.takePending()
+        // 只读快照：不在这里清空队列，避免写失败时 id 已被抹掉无法重试。
+        let ids = WaterShared.pendingIDs()
         guard !ids.isEmpty else { return }
         for id in ids {
-            try? await WaterShared.saveCup(syncId: id)
+            do {
+                try await WaterShared.saveCup(syncId: id)
+                // 写入成功才移除；按 id 删除不会影响期间新入队的项目。
+                WaterShared.removePending(id: id)
+                // O7：小组件排队的这一杯补写成功后也回传 iPhone。
+                relayCheckIn(kind: WatchCheckInSender.waterKind, amount: WaterShared.cupMl, syncID: id)
+            } catch {
+                // 写入失败：保留 id 在队列中，下次补写重试。
+                // 刻意不中断循环，让后续样本照常补写；队列本身就是失败恢复机制。
+            }
         }
     }
 
@@ -113,6 +124,7 @@ final class AppEnvironment: ObservableObject {
     func addWater(_ ml: Double) async {
         do {
             try await store.addWater(ml: ml)
+            relayCheckIn(kind: WatchCheckInSender.waterKind, amount: ml)
             await refresh()
         } catch {
             self.errorMessage = (error as? LocalizedError)?.errorDescription
@@ -123,10 +135,18 @@ final class AppEnvironment: ObservableObject {
     func addCaffeine(_ mg: Double) async {
         do {
             try await store.addCaffeine(mg: mg)
+            relayCheckIn(kind: WatchCheckInSender.caffeineKind, amount: mg)
             await refresh()
         } catch {
             self.errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
         }
+    }
+
+    /// O7：本机打卡已落 HealthKit 后回传 iPhone。
+    /// 回传失败（会话未激活 / 手机不可达且排队失败）只影响即时性，不影响本机数据，
+    /// 因此这里吞掉一切结果，不向界面报错。
+    private func relayCheckIn(kind: String, amount: Double, syncID: String = UUID().uuidString) {
+        WatchCheckInSender.send(kind: kind, amount: amount, syncID: syncID)
     }
 }

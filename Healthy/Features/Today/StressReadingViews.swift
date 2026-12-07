@@ -40,7 +40,7 @@ struct StressReadingDetailView: View {
                     .fill(levelColor)
                     .frame(width: 12, height: 12)
                 Text(hrvText)
-                    .font(AppType.display(34))
+                    .font(AppType.rounded(.largeTitle))
                 Text(levelText)
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(levelColor)
@@ -341,7 +341,7 @@ struct StressSourceInfoView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous))
     }
 }
 

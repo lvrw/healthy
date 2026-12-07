@@ -1,15 +1,47 @@
 import Charts
 import SwiftData
 import SwiftUI
-import UIKit
 
 struct TodayView: View {
     @Environment(\.modelContext) private var context
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(AppModel.self) private var appModel
-    @Query(sort: \DailyScore.dayKey, order: .reverse) private var scores: [DailyScore]
-    @Query(sort: \DailyMetrics.dayKey, order: .reverse) private var metrics: [DailyMetrics]
-    @Query(sort: \DailyReport.dayKey, order: .reverse) private var reports: [DailyReport]
+    /// O4 保守版：建议卡露出饮水 / 咖啡因状态后，点按切到「行动」标签去打卡维护。
+    @Environment(AppTabState.self) private var tabState
+    @Query private var scores: [DailyScore]
+    @Query private var metrics: [DailyMetrics]
+    @Query private var reports: [DailyReport]
+
+    /// 今日页只回看最近 120 天（与全量同步窗口一致）。
+    ///
+    /// 原先三个 @Query 都是全量：历史行越多，冷启动首帧要 fault 的字段越多。
+    /// 真机埋点里「今日 · 首帧阻塞」常态 170ms、最差 304ms，就是这段全量加载占住主线程。
+    /// 120 天之外的记录只可能被趋势页 / 设置页用到，本页不需要。
+    private static let recentDayLimit = 120
+
+    init() {
+        var scoreDescriptor = FetchDescriptor<DailyScore>(
+            sortBy: [SortDescriptor(\.dayKey, order: .reverse)]
+        )
+        scoreDescriptor.fetchLimit = Self.recentDayLimit
+        _scores = Query(scoreDescriptor)
+
+        var metricsDescriptor = FetchDescriptor<DailyMetrics>(
+            sortBy: [SortDescriptor(\.dayKey, order: .reverse)]
+        )
+        metricsDescriptor.fetchLimit = Self.recentDayLimit
+        _metrics = Query(metricsDescriptor)
+
+        var reportDescriptor = FetchDescriptor<DailyReport>(
+            sortBy: [SortDescriptor(\.dayKey, order: .reverse)]
+        )
+        reportDescriptor.fetchLimit = Self.recentDayLimit
+        _reports = Query(reportDescriptor)
+    }
+    /// 喝水目标 / 咖啡因上限与行动页共用同一组偏好（IntakeGoal 单一数据源），
+    /// 用户在行动页改配置后本页状态行立即跟随。
+    @AppStorage(IntakeGoal.waterDefaultsKey) private var storedWaterTargetMl = IntakeGoal.defaultWaterTargetMl
+    @AppStorage(IntakeGoal.caffeineDefaultsKey) private var storedCaffeineLimitMg = IntakeGoal.defaultCaffeineLimitMg
     @State private var isGeneratingBriefing = false
     @State private var briefingError: String?
     @State private var didAttemptAutoGenerate = false
@@ -22,6 +54,8 @@ struct TodayView: View {
     @State private var showStressInfo = false
     /// 详情页入口：HRV 曲线进 HRV 详情，压力曲线 / 状态简介进压力详情。
     @State private var detailMode: DayDetailMode?
+    /// P1-9：趋势卡指标值 30pt（原 AppType.display(30)）落在档位空隙，等比保留。
+    @ScaledMetric(relativeTo: .title) private var trendMetricSize: CGFloat = 30
     @State private var showShare = false
     @State private var showBriefingDetail = false
     /// 设置入口已从底部菜单栏移到今日页右上角。
@@ -30,9 +64,13 @@ struct TodayView: View {
     @State private var isRefreshingAll = false
     /// 手动标记「当天数据不全」的面板。
     @State private var showIncompletePicker = false
+    /// O6：行动洞察引擎已算出的结论转成的建议卡洞察行；无结论（不足 14 天 / 无显著差异）时为 nil，不渲染。
+    @State private var insightLine: AdviceInsight.Line?
 
-    private var todayScore: DailyScore? { scores.first }
-    private var todayMetrics: DailyMetrics? { metrics.first }
+    /// 当日数据必须按 todayKey 精确匹配，不能取 dayKey 最大行：
+    /// 跨时区、存在未来日期行或未跨天同步时，最大行可能不是今天（与 todayReportRow 口径一致）。
+    private var todayScore: DailyScore? { scores.first { $0.dayKey == todayKey } }
+    private var todayMetrics: DailyMetrics? { metrics.first { $0.dayKey == todayKey } }
 
     /// 系统根据今天的原始快照判定为不全的数据源；仅供标记面板提示，不参与评分。
     private var incompleteSourcesDetected: Set<MetricSource> {
@@ -54,38 +92,69 @@ struct TodayView: View {
 
     var body: some View {
         NavigationStack {
-            GeometryReader { proxy in
-                ScrollView {
-                    VStack(spacing: 0) {
-                        heroHeader(topInset: proxy.safeAreaInsets.top)
-                        if todayMetrics == nil {
-                            emptyState
-                        } else {
-                            VStack(spacing: 16) {
-                                trendCard
-                                adviceCard
-                                sectionTitle("指标详情")
-                                componentCards
-                                completenessFootnote
-                                groupCards
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.top, 18)
-                            .padding(.bottom, 24)
+            ScrollView {
+                VStack(spacing: 0) {
+                    pageHeader
+                    // H3：状态色卡 = 第一张卡。无评分数据时 level 为 nil，退回普通卡底。
+                    StatusBannerView(
+                        stress: todayScore?.stress,
+                        readiness: todayScore?.readiness,
+                        confidenceRaw: todayScore?.confidenceRaw,
+                        onInfo: { showStressInfo = true },
+                        // B2：主动作收窄到「状态大字 + 四段条 + 分数行」，ⓘ 不再被整块手势吞掉；
+                        // VoiceOver 下主动作（Button）与 ⓘ 说明动作都可聚焦。
+                        onTap: todayScore != nil ? { detailMode = .stress } : nil,
+                        showsChevron: true,
+                        style: .card
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.top, 16)
+                    if todayMetrics == nil {
+                        emptyState
+                    } else {
+                        VStack(spacing: 16) {
+                            trendCard
+                            adviceCard
+                            sectionTitle("指标详情")
+                            componentCards
+                            completenessFootnote
+                            groupCards
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 18)
+                        .padding(.bottom, 24)
                     }
                 }
-                // 顶部下拉刷新：iOS 标准原生 spinner，与「刷新健康数据」按钮走同一套逻辑。
-                .withPullToRefresh {
-                    await pullToRefresh()
-                }
-                .background(AppScreenBackground(tone: .white))
             }
-            // 头图延伸到状态栏下方；GeometryReader 忽略安全区后才能读到真实的状态栏高度，
-            // 用于给右上角悬浮按钮留出位置。
-            .ignoresSafeArea(edges: .top)
-            // 首页改为沉浸式插画头图，隐藏系统导航栏；子页面 push 后仍保留各自的返回栏。
-            .toolbar(.hidden, for: .navigationBar)
+            // 顶部下拉刷新：iOS 标准原生 spinner，与「刷新健康数据」按钮走同一套逻辑。
+            .withPullToRefresh {
+                await pullToRefresh()
+            }
+            .background(AppScreenBackground(tone: .white))
+            // H3：恢复系统导航栏（空标题），刷新 / 设置进 toolbar。
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        refreshAll()
+                    } label: {
+                        if isRefreshingAll {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                    .accessibilityLabel("刷新健康数据")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("设置")
+                }
+            }
             .sheet(isPresented: $showShare) {
                 ShareCardView(score: todayScore, metrics: todayMetrics)
             }
@@ -104,6 +173,18 @@ struct TodayView: View {
             }
             .task {
                 await loadBriefingIfNeeded()
+            }
+            // O6：数据（指标 / 评分 / 喝水目标）变化时重算洞察行；纯计算放后台，body 只读缓存。
+            .task(id: insightDataVersion) {
+                await refreshInsightLine()
+            }
+            // 冷启动时当日评分 / 基线可能尚未落地：数据到位后再试一次自动生成，
+            // 与 loadBriefingIfNeeded 中「未就绪不消耗令牌」配合，避免智能解读静默缺失。
+            .onChange(of: todayScore?.dayKey) { _, _ in
+                Task { await loadBriefingIfNeeded() }
+            }
+            .onChange(of: todayScore?.baselineDays) { _, _ in
+                Task { await loadBriefingIfNeeded() }
             }
             .task {
                 if currentSnapshot == nil {
@@ -135,105 +216,35 @@ struct TodayView: View {
         }
     }
 
-    // MARK: - 顶部 Hero
+    // MARK: - 页头一行（H3）
 
-    /// 参考图布局：整宽插画 + 弧形下沿，状态文案与四段状态条居中排在插画下方。
-    private func heroHeader(topInset: CGFloat) -> some View {
-        // 某些被安全区裁剪过的坐标系里 GeometryProxy 会退化成 0，
-        // 用 keyWindow 的真实状态栏高度兜底，避免悬浮按钮钻进状态栏。
-        let inset = max(topInset, windowTopSafeInset)
-        return VStack(spacing: 0) {
-            ZStack(alignment: .topTrailing) {
-                HeroAuroraArt()
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 250)
-                    .clipped()
-                    .mask(HeroBottomCurve())
-                    .accessibilityHidden(true)
-                heroActions
-                    .padding(.top, inset + 8)
-                    .padding(.trailing, 16)
-            }
-            StatusBannerView(
-                stress: todayScore?.stress,
-                readiness: todayScore?.readiness,
-                confidenceRaw: todayScore?.confidenceRaw,
-                onInfo: { showStressInfo = true },
-                showsChevron: true,
-                style: .hero
-            )
-            .padding(.horizontal, 20)
-            .padding(.top, 12)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if todayScore != nil {
-                    detailMode = .stress
-                }
-            }
-            .accessibilityHint("轻点查看今日压力详情")
+    /// H3：沉浸头图退场后，页头收成「问候 + 日期」两行左对齐文字。
+    /// 全语义档（AppType.cardTitle / small），无固定高度，Dynamic Type 全自动。
+    private var pageHeader: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(greeting)
+                .font(AppType.cardTitle)
+            Text(dayText)
+                .font(AppType.small)
+                .foregroundStyle(.secondary)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
     }
 
-    /// 备用读数：keyWindow 的真实顶部安全区，机型 / 方向变化时也能取到。
-    @MainActor
-    private var windowTopSafeInset: CGFloat {
-        UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows }
-            .first { $0.isKeyWindow }?
-            .safeAreaInsets.top ?? 0
+    /// 问候语按当前时刻分段：`<11` 早上好、`<18` 下午好、否则晚上好
+    /// （边界为约定值，产品口径变化时只调这两个数）。
+    private var greeting: String {
+        let hour = Calendar.current.component(.hour, from: .now)
+        if hour < 11 { return "早上好" }
+        if hour < 18 { return "下午好" }
+        return "晚上好"
     }
 
-    private var heroActions: some View {
-        HStack(spacing: 10) {
-            heroActionButton(
-                systemName: "arrow.clockwise",
-                label: "刷新健康数据",
-                isLoading: isRefreshingAll,
-                action: refreshAll
-            )
-            heroActionButton(
-                systemName: "square.and.arrow.up",
-                label: "分享",
-                action: { showShare = true }
-            )
-            heroActionButton(
-                systemName: "gearshape",
-                label: "设置",
-                action: { showSettings = true }
-            )
-        }
-    }
-
-    private func heroActionButton(
-        systemName: String,
-        label: String,
-        isLoading: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            ZStack {
-                Circle()
-                    .fill(Color(uiColor: .secondarySystemGroupedBackground).opacity(0.92))
-                    .overlay(
-                        Circle().strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
-                    )
-                if isLoading {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(AppPalette.ink)
-                } else {
-                    Image(systemName: systemName)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(AppPalette.ink)
-                }
-            }
-            .frame(width: 34, height: 34)
-            .shadow(color: .black.opacity(0.10), radius: 8, x: 0, y: 2)
-        }
-        .buttonStyle(.plain)
-        .disabled(isLoading)
-        .accessibilityLabel(label)
+    /// 「M月d日 星期X」：沿用系统 Date.FormatStyle（与其他页面的 date.formatted 习惯一致）。
+    private var dayText: String {
+        Date.now.formatted(.dateTime.month().day().weekday(.wide))
     }
 
     private var emptyState: some View {
@@ -243,7 +254,7 @@ struct TodayView: View {
                 .foregroundStyle(AppPalette.ink4)
             Text("还没有健康数据")
                 .font(.headline)
-            Text("去「设置」授权 HealthKit，或载入示例数据。")
+            Text("去「设置 → 数据管理」载入示例数据，或授权 HealthKit 后下拉刷新。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -298,6 +309,8 @@ struct TodayView: View {
     private var adviceCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             adviceRow
+            insightRow
+            intakeStatusRow
             summaryBody
             Text(updateText)
                 .font(.caption2)
@@ -307,6 +320,154 @@ struct TodayView: View {
         }
         .appCard()
         .cardScrollEffect()
+    }
+
+    /// 生效的喝水目标（毫升）与咖啡因上限（毫克），与 ActionDetailView 同口径钳制。
+    private var waterTargetMl: Double {
+        IntakeGoal.clamp(storedWaterTargetMl, in: IntakeGoal.waterRange)
+    }
+    private var caffeineLimitMg: Double {
+        IntakeGoal.clamp(storedCaffeineLimitMg, in: IntakeGoal.caffeineRange)
+    }
+
+    /// O4 保守版：饮水 / 咖啡因的维护仍只在「行动」页（本页既有决策不推翻），
+    /// 这里在建议卡内露出一条当日只读状态，点按切到行动标签去打卡。
+    /// 当日既没有饮水也没有咖啡因数据时整行隐藏，不显示 0/0。
+    @ViewBuilder
+    private var intakeStatusRow: some View {
+        if let statusText = intakeStatusText {
+            Button {
+                tabState.selection = .actions
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "drop.fill")
+                        .font(AppType.tiny.weight(.bold))
+                        .foregroundStyle(AppPalette.water)
+                    Text(statusText)
+                        .font(AppType.small.monospacedDigit())
+                        .foregroundStyle(AppPalette.ink2)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(AppType.tiny.weight(.semibold))
+                        .foregroundStyle(AppPalette.ink4)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(
+                    Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("今日\(statusText)。轻点前往行动页记录饮水和咖啡因")
+        }
+    }
+
+    /// 状态行文案：只拼当日有数据的部分（水 / 咖啡因各自独立判断），
+    /// 形如「今日 饮水 850/1500 毫升 · 咖啡因 120/400 毫克」；全无数据返回 nil。
+    private var intakeStatusText: String? {
+        var parts: [String] = []
+        if let water = todayMetrics?.waterTotalMl {
+            parts.append("饮水 \(Int(water.rounded()))/\(Int(waterTargetMl.rounded())) 毫升")
+        }
+        if let caffeine = todayMetrics?.dietaryCaffeineMg {
+            parts.append("咖啡因 \(Int(caffeine.rounded()))/\(Int(caffeineLimitMg.rounded())) 毫克")
+        }
+        guard !parts.isEmpty else { return nil }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: - O6 洞察建议行
+
+    /// 数据版本：指标 / 评分 / 喝水目标任一变化才重算洞察行（与洞察页的失效思路一致）。
+    private var insightDataVersion: String {
+        [
+            "\(metrics.count)",
+            metrics.first?.dayKey ?? "",
+            "\(scores.count)",
+            "\(scores.first?.computedAt.timeIntervalSince1970 ?? 0)",
+            "\(waterTargetMl)",
+            "\(caffeineLimitMg)",
+        ].joined(separator: "|")
+    }
+
+    /// 与洞察页同口径的后台重算：近 30 天指标 + 评分 → ActionImpactEngine.evaluate → 取第一条结论。
+    /// 不新增任何统计算法；饮水 / 咖啡因用 DailyMetrics 的合并总量（waterTotalMl / dietaryCaffeineMg），
+    /// 与行动页、评分层一致。
+    @MainActor
+    private func refreshInsightLine() async {
+        let cutoff = DayKey.addingDays(-29, to: DayKey.startOfDay(.now))
+        var scoreByKey: [String: Double] = [:]
+        for score in scores {
+            if let stress = score.stress {
+                scoreByKey[score.dayKey] = stress
+            }
+        }
+        let actionDays: [ActionDay] = metrics
+            .filter { $0.date >= cutoff }
+            .sorted { $0.date < $1.date }
+            .compactMap { metric in
+                guard let stress = scoreByKey[metric.dayKey] else { return nil }
+                var manual: [String: Double] = [:]
+                if let water = metric.waterTotalMl {
+                    manual["water"] = water
+                }
+                if let caffeine = metric.dietaryCaffeineMg {
+                    manual["caffeine"] = caffeine
+                }
+                return ActionDay(date: metric.date, stress: stress, snapshot: metric.snapshot, manual: manual)
+            }
+        let waterTargetMl = self.waterTargetMl
+        let caffeineLimitMg = self.caffeineLimitMg
+        let summary = await Task.detached(priority: .utility) {
+            ActionImpactEngine.evaluate(
+                days: actionDays,
+                waterTargetMl: waterTargetMl,
+                caffeineLimitMg: caffeineLimitMg
+            )
+        }.value
+        insightLine = AdviceInsight.line(
+            from: summary,
+            waterTargetMl: waterTargetMl,
+            caffeineLimitMg: caffeineLimitMg
+        )
+    }
+
+    /// 洞察行：文案来自 AdviceInsight（只复用引擎已算出的结论），点按切到行动页查看完整洞察。
+    /// 无结论时整行隐藏（不硬造建议）。
+    @ViewBuilder
+    private var insightRow: some View {
+        if let line = insightLine {
+            Button {
+                tabState.selection = .actions
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: line.isPositive ? "chart.line.uptrend.xyaxis" : "chart.line.downtrend.xyaxis")
+                        .font(AppType.tiny.weight(.bold))
+                        .foregroundStyle(line.isPositive ? AppPalette.teal : AppPalette.orange)
+                        .frame(width: 22, height: 22)
+                        .background(Color(.secondarySystemGroupedBackground), in: Circle())
+                    Text(line.text)
+                        .font(AppType.small)
+                        .foregroundStyle(AppPalette.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(AppType.tiny.weight(.semibold))
+                        .foregroundStyle(AppPalette.ink4)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(
+                    Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(line.text)轻点前往行动页查看洞察详情")
+        }
     }
 
     private func trendMetric(
@@ -330,13 +491,15 @@ struct TodayView: View {
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(AppType.tiny.weight(.semibold))
                         .foregroundStyle(.tertiary)
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 2) {
                     Text(value.map { "\(Int($0.rounded()))" } ?? "—")
-                        .font(AppType.display(30))
+                        .font(.system(size: trendMetricSize, weight: .bold, design: .rounded))
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .foregroundStyle(value == nil ? Color.secondary : Color.primary)
                         .contentTransition(.numericText())
                     Text(unit)
@@ -346,13 +509,13 @@ struct TodayView: View {
                 HStack(spacing: 3) {
                     if let noteSymbol {
                         Image(systemName: noteSymbol)
-                            .font(.system(size: 8, weight: .bold))
+                            .font(AppType.tiny.weight(.bold))
                             .foregroundStyle(noteTint)
                     }
                     Text(noteText)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
                 }
                 trendChart(values: values, tint: tint)
                     .frame(height: 48)
@@ -514,6 +677,19 @@ struct TodayView: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.plain)
+            // B3：分享入口从页头悬浮按钮移到建议卡，成为第三段；沿用现有 showShare sheet。
+            // 无评分数据时隐藏（分享对象是今日评分卡，没有分数就没有可分享的内容）。
+            if todayScore != nil {
+                Divider().frame(height: 16)
+                Button {
+                    showShare = true
+                } label: {
+                    Text("分享")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("分享今日评分")
+            }
         }
         .font(.subheadline.weight(.semibold))
         .foregroundStyle(AppPalette.greenDeep)
@@ -613,8 +789,11 @@ struct TodayView: View {
                 title: "睡眠",
                 icon: "moon.zzz.fill",
                 tint: .indigo,
-                rows: SleepCardView.detailRows(metrics),
-                footnote: "恢复性分为展示指标，不参与状态 / 压力评分；dip 由全天平均心率推算。"
+                rows: SleepCardView.detailRows(
+                    metrics,
+                    recentRestingHR: self.metrics.dropFirst().map(\.restingHR)
+                ),
+                footnote: "恢复性分为展示指标，不参与状态 / 压力评分；夜间心率下降以近 3 天平均静息心率为基线。"
             )
             let autonomicGroup = MetricGroup(
                 title: "心率变异性 / 静息心率",
@@ -645,7 +824,8 @@ struct TodayView: View {
                         showsDetail: true,
                         skipLabel: skipLabel(
                             for: [.sleep], skipped: skipped, hasScore: readiness?.sleep != nil
-                        )
+                        ),
+                        recentRestingHR: self.metrics.dropFirst().map(\.restingHR)
                     )
                 }
                 metricCardLink(group: autonomicGroup, score: readiness?.autonomic) {
@@ -918,7 +1098,6 @@ struct TodayView: View {
 
     private func loadBriefingIfNeeded() async {
         guard !didAttemptAutoGenerate else { return }
-        didAttemptAutoGenerate = true
         if let existing = todayReportRow {
             switch existing.status {
             case .success:
@@ -930,12 +1109,18 @@ struct TodayView: View {
             case .pending:
                 briefingError = "上次生成没有完成（可能被中断），点击重试。"
             }
+            // 已有当日报告行：无需自动生成，标记避免每次进页面重复判定。
+            didAttemptAutoGenerate = true
             return
         }
+        // 数据未就绪（无当日评分、基线不足、AI 未配置）时不消耗令牌，
+        // 待同步落地后由刷新触发的 loadBriefingIfNeeded 再试，避免本次会话永不生成。
         guard BriefingService.isConfigured(),
               let score = todayScore,
               score.baselineDays >= 3
         else { return }
+        // 只有真正要发起生成时才置位，防止 guard 提前 return 后令牌被白白消耗。
+        didAttemptAutoGenerate = true
         generateBriefing(force: false)
     }
 
@@ -1092,143 +1277,6 @@ struct TodayView: View {
             ? ""
             : " · \(latest.date.formatted(.dateTime.month().day()))"
         return String(format: "%.1f℃%@", temperature, suffix)
-    }
-}
-
-/// 首页插画的下沿弧形裁切：左右两端收高，中间向下鼓出，衔接下方白色内容区。
-private struct HeroBottomCurve: Shape {
-    var dip: CGFloat = 26
-
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        path.move(to: .zero)
-        path.addLine(to: CGPoint(x: rect.maxX, y: 0))
-        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - dip))
-        path.addQuadCurve(
-            to: CGPoint(x: 0, y: rect.maxY - dip),
-            control: CGPoint(x: rect.midX, y: rect.maxY + dip)
-        )
-        path.closeSubpath()
-        return path
-    }
-}
-
-/// 首页头图：抽象的「晨光 + 节律线」——柔和的薄荷 / 淡紫光斑，
-/// 加一条压力律动曲线。浅色是清晨青绿，深色压成深夜森林，避免亮白断层。
-private struct HeroAuroraArt: View {
-    /// 顶部主色：浅色薄荷，深色墨绿。
-    private static let topTint = AppPalette.adaptive(
-        light: (0.851, 0.949, 0.890),
-        dark: (0.047, 0.106, 0.078)
-    )
-    /// 中部过渡色：浅色接近页面白，深色压到近黑。
-    private static let midTint = AppPalette.adaptive(
-        light: (0.961, 0.984, 0.973),
-        dark: (0.055, 0.075, 0.063)
-    )
-
-    var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [
-                    Self.topTint,
-                    Self.midTint,
-                    Color(uiColor: .systemGroupedBackground)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottom
-            )
-
-            // 左上薄荷 + 右侧淡紫 + 底部天蓝三团柔光，深色下调透明度避免发灰。
-            RadialGradient(
-                colors: [AppPalette.green.opacity(0.34), .clear],
-                center: UnitPoint(x: 0.14, y: 0.18),
-                startRadius: 8,
-                endRadius: 240
-            )
-            RadialGradient(
-                colors: [AppPalette.lav.opacity(0.24), .clear],
-                center: UnitPoint(x: 0.92, y: 0.38),
-                startRadius: 8,
-                endRadius: 220
-            )
-            RadialGradient(
-                colors: [AppPalette.sky.opacity(0.20), .clear],
-                center: UnitPoint(x: 0.34, y: 0.96),
-                startRadius: 8,
-                endRadius: 190
-            )
-
-            // 右上角三层柔光圆环，与悬浮按钮错开，增加层次。
-            ZStack {
-                Circle()
-                    .stroke(Color.primary.opacity(0.10), lineWidth: 1)
-                    .frame(width: 96, height: 96)
-                Circle()
-                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-                    .frame(width: 156, height: 156)
-                Circle()
-                    .stroke(Color.primary.opacity(0.05), lineWidth: 1)
-                    .frame(width: 222, height: 222)
-            }
-            .offset(x: 132, y: -72)
-
-            // 主律动线 + 一条错位的淡淡副线，模拟一天的呼吸感。
-            VStack {
-                Spacer()
-                ZStack {
-                    HeroRhythmLine(phase: 1.6)
-                        .stroke(
-                            LinearGradient(
-                                colors: [
-                                    AppPalette.teal.opacity(0.10),
-                                    AppPalette.teal.opacity(0.22)
-                                ],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            ),
-                            style: StrokeStyle(lineWidth: 1.2, lineCap: .round, lineJoin: .round)
-                        )
-                        .offset(y: 14)
-                    HeroRhythmLine()
-                        .stroke(
-                            LinearGradient(
-                                colors: [
-                                    AppPalette.teal.opacity(0.35),
-                                    AppPalette.greenDeep.opacity(0.75)
-                                ],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            ),
-                            style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
-                        )
-                }
-                .frame(height: 62)
-                .padding(.horizontal, 26)
-                .padding(.bottom, 52)
-            }
-        }
-    }
-}
-
-/// 装饰用的平滑律动曲线：两端收敛、中间起伏，模拟一天的节律感。
-private struct HeroRhythmLine: Shape {
-    /// 相位偏移，用于叠一条错位的副线。
-    var phase: CGFloat = 0
-
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let steps = 160
-        func point(at t: CGFloat) -> CGPoint {
-            let envelope = 0.3 + 0.7 * sin(t * .pi)
-            let y = rect.midY + sin(t * .pi * 3.4 + 0.4 + phase) * rect.height * 0.34 * envelope
-            return CGPoint(x: rect.minX + rect.width * t, y: y)
-        }
-        path.move(to: point(at: 0))
-        for step in 1...steps {
-            path.addLine(to: point(at: CGFloat(step) / CGFloat(steps)))
-        }
-        return path
     }
 }
 

@@ -77,7 +77,7 @@ struct SleepPeriodView: View {
     private var statsCard: some View {
         let columns = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
         return VStack(alignment: .leading, spacing: 12) {
-            AppSectionHeader(title: isMonth ? "本月概览" : "本周概览", icon: "calendar.badge.clock", tint: .indigo)
+            AppSectionHeader(title: isMonth ? "本月概览" : "本周概览", icon: "calendar.badge.clock", tint: AppPalette.sleep)
             LazyVGrid(columns: columns, spacing: 10) {
                 statTile("平均时长", stats.averageTotalH.map { String(format: "%.1f h", $0) } ?? "—")
                 statTile("平均质量", stats.averageQuality.map { "\(Int($0.rounded())) 分" } ?? "—")
@@ -96,7 +96,7 @@ struct SleepPeriodView: View {
     private func statTile(_ title: String, _ value: String) -> some View {
         VStack(spacing: 4) {
             Text(value)
-                .font(.system(size: 17, weight: .semibold, design: .rounded))
+                .font(AppType.rounded(.headline, weight: .semibold))
                 .monospacedDigit()
                 .foregroundStyle(.primary)
             Text(title)
@@ -110,7 +110,7 @@ struct SleepPeriodView: View {
 
     private var chartCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            AppSectionHeader(title: "每日\(chartMetric.rawValue)", icon: "chart.bar.fill", tint: .indigo)
+            AppSectionHeader(title: "每日\(chartMetric.rawValue)", icon: "chart.bar.fill", tint: AppPalette.sleep)
             Picker("图表", selection: $chartMetric) {
                 ForEach(ChartMetric.allCases) { metric in
                     Text(metric.rawValue).tag(metric)
@@ -135,8 +135,8 @@ struct SleepPeriodView: View {
                             y: .value(chartMetric.rawValue, value)
                         )
                         .foregroundStyle(chartMetric == .duration
-                            ? Color.indigo.opacity(summary.dayKey == selectedKey ? 1 : 0.7)
-                            : Color.purple.opacity(summary.dayKey == selectedKey ? 1 : 0.7))
+                            ? AppPalette.sleep.opacity(summary.dayKey == selectedKey ? 1 : 0.7)
+                            : AppPalette.purple.opacity(summary.dayKey == selectedKey ? 1 : 0.7))
                         .cornerRadius(3)
                     }
                     if let selectedSummary, let value = barValue(selectedSummary) {
@@ -211,7 +211,7 @@ struct SleepPeriodView: View {
         let blanks = (startWeekday - firstWeekday + 7) % 7
         let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 7)
         return VStack(alignment: .leading, spacing: 12) {
-            AppSectionHeader(title: "晚睡日历", icon: "moon.stars.fill", tint: .orange)
+            AppSectionHeader(title: "晚睡日历", icon: "moon.stars.fill", tint: AppPalette.orange)
             LazyVGrid(columns: columns, spacing: 6) {
                 if isMonth {
                     ForEach(0..<blanks, id: \.self) { _ in
@@ -223,7 +223,7 @@ struct SleepPeriodView: View {
                 }
             }
             HStack(spacing: 12) {
-                legendDot(.orange, "晚睡")
+                legendDot(AppPalette.orange, "晚睡")
                 legendDot(.green, "正常")
                 legendDot(.gray, "无数据")
             }
@@ -236,7 +236,7 @@ struct SleepPeriodView: View {
     private func lateCell(_ summary: SleepDaySummary) -> some View {
         let tint: Color = summary.totalH == nil
             ? .gray
-            : (summary.isLateBedtime ? .orange : .green)
+            : (summary.isLateBedtime ? AppPalette.orange : AppPalette.green)
         return VStack(spacing: 3) {
             Text("\(calendar.component(.day, from: summary.date))")
                 .font(.caption2.monospacedDigit())

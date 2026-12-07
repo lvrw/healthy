@@ -199,7 +199,7 @@ struct MetricGroupDetailView: View {
                     if let overage = calorieOverageKcal, overage > 0 {
                         HStack(spacing: 3) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 9, weight: .bold))
+                                .font(AppType.tiny.weight(.bold))
                             Text("超出 \(Int(overage.rounded())) kcal")
                                 .font(.caption2.weight(.semibold).monospacedDigit())
                         }
@@ -602,7 +602,7 @@ enum MetricTrendField: String, CaseIterable, Identifiable {
     static func sourceText(for title: String) -> String {
         switch title {
         case "睡眠":
-            return "睡眠时长、分期与睡眠心率来自健康 App（主要由 Apple Watch 记录）。恢复性分为展示指标，不参与状态 / 压力评分；心率 dip 由全天平均心率推算，睡眠尚未结束的当天显示无数据。"
+            return "睡眠时长、分期与睡眠心率来自健康 App（主要由 Apple Watch 记录）。恢复性分为展示指标，不参与状态 / 压力评分；夜间心率下降以近 3 天平均静息心率为基线，睡眠尚未结束的当天显示无数据。"
         case "心率变异性 / 静息心率":
             return "HRV 取当日最新 SDNN 读数，静息心率由 Apple Watch 全天采样得出；两项均相对 28 天个人基线评估，数值缺失时沿用最近一次读数。"
         case "活动":

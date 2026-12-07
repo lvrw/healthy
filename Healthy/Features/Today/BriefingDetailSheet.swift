@@ -90,19 +90,19 @@ struct BriefingDetailSheet: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "sparkles")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(AppType.body.weight(.semibold))
                         Text("重新生成智能评分")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         Image(systemName: "arrow.counterclockwise")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(AppType.small.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.7))
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
                     .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous)
                             .fill(AppPalette.greenDeep)
                     )
                 }
@@ -183,7 +183,7 @@ struct BriefingDetailSheet: View {
             ForEach(report.cautions, id: \.self) { caution in
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.circle.fill")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(AppType.small.weight(.semibold))
                         .foregroundStyle(.red)
                         .padding(.top, 2)
                     Text(caution)

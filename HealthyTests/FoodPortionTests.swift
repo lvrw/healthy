@@ -330,4 +330,51 @@ struct FoodPortionTests {
         #expect(split.title == "米饭 150g、鸡胸肉 200g")
         #expect(split.remark == nil)
     }
+
+    // MARK: - FoodItem.mealItem（营养库直接选择 → 记录项）
+
+    @Test func libraryItemConvertsToMealItemWithParsedPortion() {
+        // 营养库里「1 碗 / 150g」的条目：转成记录项时数量取 150g，营养原样带入该份量。
+        let food = FoodItem(
+            id: "test.rice", name: "米饭", keywords: ["米饭"],
+            portion: "1 碗 / 150g",
+            nutrition: IntakeNutrition(energyKcal: 174, carbsG: 38.4),
+            imageURL: nil
+        )
+        let item = food.mealItem
+        #expect(item.name == "米饭")
+        #expect(item.portionAmount == 150)
+        #expect(item.portionUnit == "g")
+        #expect(item.perPortion.energyKcal == 174)
+        #expect(item.perPortion.carbsG == 38.4)
+        #expect(item.hasValidAmount)
+    }
+
+    @Test func libraryDrinkItemKeepsMilliliterUnitAndImage() {
+        // 饮品条目按毫升记账，官网图片 URL 一并继承，记录详情页仍能展示。
+        let food = FoodItem(
+            id: "test.latte", name: "拿铁", keywords: ["拿铁"],
+            portion: "1 杯 / 480ml",
+            nutrition: IntakeNutrition(energyKcal: 190),
+            imageURL: "https://example.com/latte.png"
+        )
+        let item = food.mealItem
+        #expect(item.portionAmount == 480)
+        #expect(item.portionUnit == "ml")
+        #expect(item.imageURL == "https://example.com/latte.png")
+    }
+
+    @Test func libraryItemWithoutParsablePortionFallsBackToDefault() {
+        // 份量写不出克数时按 100g 兜底，与 parsePortion 既有规则一致。
+        let food = FoodItem(
+            id: "test.salad", name: "自制沙拉", keywords: [],
+            portion: "1 份",
+            nutrition: IntakeNutrition(energyKcal: 120),
+            imageURL: nil
+        )
+        let item = food.mealItem
+        #expect(item.portionAmount == 100)
+        #expect(item.portionUnit == "g")
+        #expect(item.perPortion.energyKcal == 120)
+    }
 }

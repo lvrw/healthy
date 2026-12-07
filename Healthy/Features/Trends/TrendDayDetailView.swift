@@ -4,6 +4,10 @@ struct TrendDayDetailView: View {
     let score: DailyScore
     let metrics: DailyMetrics
 
+    /// P1-9：36pt 超出 largeTitle(34) 档位之上、落在空隙里，等比保留。
+    @ScaledMetric(relativeTo: .largeTitle) private var readinessScoreSize: CGFloat = 36
+    @ScaledMetric(relativeTo: .largeTitle) private var stressScoreSize: CGFloat = 36
+
     private var components: ReadinessComponents? {
         guard let json = score.readinessComponentsJSON?.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(ReadinessComponents.self, from: json)
@@ -28,16 +32,21 @@ struct TrendDayDetailView: View {
             HStack(spacing: 20) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(score.readiness.map { "\(Int($0.rounded()))" } ?? "—")
-                        .font(.system(size: 36, weight: .bold, design: .rounded))
-                        .foregroundStyle(.green)
+                        .font(.system(size: readinessScoreSize, weight: .bold, design: .rounded))
+                        // S5：状态分接 AppPalette 语义档，与首页 H3 / 日列表同源（low = green）。
+                        .foregroundStyle(AppPalette.green)
                     Text("身体状态")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(score.stress.map { "\(Int($0.rounded()))" } ?? "—")
-                        .font(.system(size: 36, weight: .bold, design: .rounded))
-                        .foregroundStyle(.orange)
+                        .font(.system(size: stressScoreSize, weight: .bold, design: .rounded))
+                        // S5：压力分用 StressEngine 四档 tint（与趋势日列表同源），不再用系统橙。
+                        .foregroundStyle(
+                            score.stress.map { StressEngine.level(for: $0, config: ScoringConfig()).tint }
+                                ?? AppPalette.orange
+                        )
                     Text(score.stress.map { "压力 · \(StressEngine.level(for: $0, config: ScoringConfig()).label)" } ?? "压力")
                         .font(.caption)
                         .foregroundStyle(.secondary)

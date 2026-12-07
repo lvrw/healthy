@@ -181,4 +181,37 @@ struct DrinkIntakeEstimatorTests {
         let totalWater = items.reduce(0) { $0 + $1.perPortion.waterMl }
         #expect(totalWater == 399)
     }
+
+    // MARK: - 用户显式编辑值保留（2026-12-03 修复）
+
+    /// 复现 bug：拍照识别一餐水为 0，编辑页手动把水改成 850，保存前的批量补齐
+    /// 会因该项不是饮品而把水归零，导致「保存不生效」。编辑 / 识别保存链路必须
+    /// 传 preservingUserValues: true 保留用户显式输入。
+    @Test("非饮品用户显式填的水，保存链路下保留、默认口径下仍归零")
+    func userEnteredWaterIsPreservedOnSavePath() {
+        let porridge = item("小米粥", 400, unit: "g", waterMl: 850)
+        // 默认口径（识别补齐 / 库匹配还原）：饭菜残留的水仍归零，防止重复统计。
+        #expect(DrinkIntakeEstimator.applying(to: porridge).perPortion.waterMl == 0)
+        // 编辑页 / 识别结果保存链路：用户显式输入是权威值，不归零。
+        let saved = DrinkIntakeEstimator.applying(to: [porridge], preservingUserValues: true)
+        #expect(saved[0].perPortion.waterMl == 850)
+    }
+
+    @Test("preservingUserValues 不影响饮品缺省字段的估算补齐")
+    func preservingFlagStillFillsMissingDrinkFields() {
+        let cola = item("可口可乐（中）", 443, unit: "ml")
+        let filled = DrinkIntakeEstimator.applying(to: [cola], preservingUserValues: true)
+        #expect(filled[0].perPortion.waterMl == 399)
+        #expect(filled[0].perPortion.caffeineMg == 39.9)
+    }
+
+    @Test("批量保存链路下，用户填的水保留而饮品缺省照常补齐")
+    func mixedItemsPreserveUserWaterAndFillDrinks() {
+        let items = DrinkIntakeEstimator.applying(to: [
+            item("米饭", 200, unit: "g", waterMl: 300), // 用户显式编辑过
+            item("可口可乐（中）", 443, unit: "ml"),      // 缺省照常估算
+        ], preservingUserValues: true)
+        #expect(items[0].perPortion.waterMl == 300)
+        #expect(items[1].perPortion.waterMl == 399)
+    }
 }

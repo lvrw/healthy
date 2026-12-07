@@ -1,20 +1,24 @@
+import Charts
 import SwiftUI
 
 /// 身体年龄详情页。对应 docs/ 原型：环形年龄 + 衰老速度标尺 + 影响因素逐项拆解。
+/// B3：删彩虹环，改为「64pt 数字主角 + 差值刻度条」——与衰老速度标尺共用同一套刻度语言。
 struct BodyAgeDetailView: View {
     let result: BodyAgeResult
     var notice: String? = nil
+    /// 近 60 天身体年龄走势（逐日回算 + 7 天平滑，升序）；样本不足两天时走势卡隐藏。
+    var trend: [BodyAgeSample] = []
 
     @State private var expandedFactor: BodyAgeFactor? = nil
     @State private var showSpeedExplanation = false
-
-    private static let gradientColors: [Color] = [.green, .teal, .blue, .purple, .orange]
 
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
                 ageHero
+                ageGapScaleCard
                 speedCard
+                trendCard
                 factorsCard
                 disclaimerCard
             }
@@ -25,41 +29,30 @@ struct BodyAgeDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    // MARK: - 身体年龄
+    // MARK: - 身体年龄主卡（B3，数字主角）
 
     private var ageHero: some View {
-        VStack(spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(Color(.secondarySystemGroupedBackground).opacity(0.9))
-                    .frame(width: 212, height: 212)
-                Circle()
-                    .stroke(
-                        AngularGradient(
-                            colors: [.blue, .mint, .green, .yellow, .orange, .pink, .purple, .blue],
-                            center: .center,
-                            startAngle: .degrees(-90),
-                            endAngle: .degrees(270)
-                        ),
-                        style: StrokeStyle(lineWidth: 11, lineCap: .round)
-                    )
-                    .frame(width: 236, height: 236)
-                    .opacity(0.85)
-                VStack(spacing: 4) {
-                    Text("身体年龄")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Text(result.ageText)
-                        .font(.system(size: 50, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                        .contentTransition(.numericText())
+        VStack(alignment: .leading, spacing: 8) {
+            // 数值单元（属性词 + 主数字 + 差值徽章）同属一个视觉单元，
+            // 封顶 xxxLarge 由父卡施加到这一组（TYPE_SCALE §7.2.1 / §7.3）。
+            VStack(alignment: .leading, spacing: 8) {
+                Text("身体年龄")
+                    .font(AppType.body)
+                    .foregroundStyle(.secondary)
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    BodyAgeHeroValue(ageText: result.ageText)
                     Text(result.gapText)
-                        .font(.subheadline.weight(.medium))
+                        .font(AppType.cardTitle)
                         .foregroundStyle(result.gapColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(result.gapColor.opacity(0.12), in: Capsule())
+                    Spacer(minLength: 0)
                 }
             }
-            .frame(height: 250)
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
 
+            // 以下是句子（TYPE_SCALE §7.3），出笼，不封顶。
             if let age = result.chronologicalAge {
                 Text(String(format: "实际年龄 %.1f 岁 · 各项影响合计 %+.1f 岁", age, result.ageGap ?? 0))
                     .font(.caption)
@@ -68,12 +61,29 @@ struct BodyAgeDetailView: View {
             if let notice {
                 Text(notice)
                     .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .multilineTextAlignment(.center)
+                    .foregroundStyle(AppPalette.orangeText)
+                    .multilineTextAlignment(.leading)
             }
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .appCard()
+    }
+
+    /// B3 差值刻度条：−5 … 0 … +5 岁，与衰老速度标尺同一枚 marker、同一套胶囊轨道，
+    /// 视觉上与 speedCard 的刻度条成对。gap 无法估算时 marker 落在中点 0（与徽章「无法估算」并存）。
+    private var ageGapScaleCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // 与 speedCard 的「衰老速度」标题成对，保持页面统一的刻度语言。
+            Text("与实际年龄差")
+                .font(.headline)
+            BodyAgeSpeedScale(
+                speed: result.ageGap ?? 0,
+                domain: -5...5,
+                labels: ("-5岁", "0", "+5岁")
+            )
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .appCard()
     }
 
     // MARK: - 衰老速度
@@ -94,7 +104,7 @@ struct BodyAgeDetailView: View {
 
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(result.speedText)
-                    .font(.system(size: 34, weight: .bold, design: .rounded))
+                    .font(AppType.rounded(.largeTitle))
                     .monospacedDigit()
                     .foregroundStyle(result.speedColor)
                 Text("x")
@@ -103,10 +113,10 @@ struct BodyAgeDetailView: View {
                 if result.isAgingSpeedBaseline {
                     Text("基准 · 数据积累中")
                         .font(.caption2.weight(.medium))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(AppPalette.orangeText)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(Color.orange.opacity(0.12), in: Capsule())
+                        .background(AppPalette.orange.opacity(0.12), in: Capsule())
                 }
                 Spacer()
             }
@@ -116,7 +126,7 @@ struct BodyAgeDetailView: View {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "quote.bubble.fill")
                     .font(.caption)
-                    .foregroundStyle(.teal)
+                    .foregroundStyle(AppPalette.teal)
                 Text(result.interpretation)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -137,7 +147,7 @@ struct BodyAgeDetailView: View {
                     .padding(.top, 8)
             }
             .font(.subheadline.weight(.medium))
-            .tint(.purple)
+            .tint(AppPalette.purple)
         }
         .appCard()
     }
@@ -147,6 +157,53 @@ struct BodyAgeDetailView: View {
             return "每日随健康数据更新 · 约需 \(BodyAgeScale.minimumDataDays) 天连续数据（完整 7 天窗口 + ≥ \(BodyAgeScale.minimumSpanDays) 天趋势）"
         }
         return "每日随健康数据更新 · 近 \(result.sampleSpanDays) 天身体年龄趋势拟合"
+    }
+
+    // MARK: - 近期走势（O3）
+
+    /// 近期身体年龄走势小卡：引擎对近 60 天逐日回算（复用衰老速度同一批样本与 7 天平滑口径），
+    /// 展示成迷你折线 + 一句走势总结。引擎某天凑不满 7 天输入窗口会跳过该日，折线按日期绘制。
+    @ViewBuilder
+    private var trendCard: some View {
+        if trend.count >= 2 {
+            VStack(alignment: .leading, spacing: 12) {
+                AppSectionHeader(title: "近期走势", icon: "chart.line.uptrend.xyaxis", tint: AppPalette.purple)
+                Chart(trend) { sample in
+                    LineMark(
+                        x: .value("日期", sample.date),
+                        y: .value("身体年龄", sample.bodyAge)
+                    )
+                    .interpolationMethod(.catmullRom)
+                    .foregroundStyle(AppPalette.purple)
+                    .lineStyle(StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+                }
+                .chartXAxis(.hidden)
+                .chartYAxis(.hidden)
+                .frame(height: 56)
+                .accessibilityHidden(true)
+                Text(trendSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .appCard()
+        }
+    }
+
+    /// 走势总结句：起点 → 终点 + 方向判断（±0.3 岁以内算持平，避免把噪声读成趋势）。
+    private var trendSummary: String {
+        guard let first = trend.first, let last = trend.last else { return "" }
+        let delta = last.bodyAge - first.bodyAge
+        let direction: String
+        if delta <= -0.3 {
+            direction = "整体在变年轻"
+        } else if delta >= 0.3 {
+            direction = "整体在变老"
+        } else {
+            direction = "基本持平"
+        }
+        let span = Calendar.current.dateComponents([.day], from: first.date, to: last.date).day ?? 0
+        return String(format: "近 %d 天从 %.1f 岁到 %.1f 岁，%@。", span, first.bodyAge, last.bodyAge, direction)
     }
 
     // MARK: - 影响因素
@@ -260,8 +317,8 @@ struct BodyAgeDetailView: View {
 
     private func factorColor(_ adjustment: BodyAgeAdjustment?) -> Color {
         guard let years = adjustment?.years else { return .secondary }
-        if years > 0.05 { return .orange }
-        if years < -0.05 { return .green }
+        if years > 0.05 { return AppPalette.orangeText }
+        if years < -0.05 { return AppPalette.greenText }
         return .secondary
     }
 
@@ -269,7 +326,7 @@ struct BodyAgeDetailView: View {
 
     private var disclaimerCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            AppSectionHeader(title: "关于这个估算", icon: "info.circle.fill", tint: .purple)
+            AppSectionHeader(title: "关于这个估算", icon: "info.circle.fill", tint: AppPalette.purple)
             Text("身体年龄 = 实际年龄 + 各项影响之和。每一项都相对自己的参考带加减，并单独封顶；缺失的数据不参与计算。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -284,14 +341,39 @@ struct BodyAgeDetailView: View {
     }
 }
 
+/// B3：64pt 主数字单元。64 是非档位字号（介于 largeTitle 34 与显示级之间），
+/// 不进 token、就地 `@ScaledMetric(relativeTo: .largeTitle)` 保真缩放（TYPE_SCALE §一 B / §四）。
+/// 封顶 xxxLarge 必须由父卡施加到本子视图才生效（§7.2.1，样板同原 BodyAgeRingValue）；
+/// 差值徽章在父卡与数值同一封顶子树内，句子 caption 出笼。
+private struct BodyAgeHeroValue: View {
+    let ageText: String
+
+    @ScaledMetric(relativeTo: .largeTitle) private var ageValueSize: CGFloat = 64
+
+    var body: some View {
+        Text(ageText)
+            .font(.system(size: ageValueSize, weight: .bold, design: .rounded))
+            .monospacedDigit()
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .contentTransition(.numericText())
+    }
+}
+
 /// 原型里的 -1x ~ 3x 渐变标尺，1x 为中性基准刻度。
+/// B3 泛化：`domain` / `labels` 带默认值，速度卡既有调用点行为零变化；
+/// 差值刻度条传 `domain: -5...5` 与对应端点标签复用同一套几何与 marker。
 struct BodyAgeSpeedScale: View {
     var speed: Double
     var showLabels: Bool = true
+    /// 刻度域，默认为衰老速度的 −1x…3x（`BodyAgeScale.lower…upper`）。
+    var domain: ClosedRange<Double> = BodyAgeScale.lower...BodyAgeScale.upper
+    /// 左 / 中 / 右三个端点标注，默认为速度标尺的刻度文案。
+    var labels: (String, String, String) = ("-1x", "1x", "3x")
 
     private var fraction: CGFloat {
-        let clamped = min(max(speed, BodyAgeScale.lower), BodyAgeScale.upper)
-        return CGFloat((clamped - BodyAgeScale.lower) / (BodyAgeScale.upper - BodyAgeScale.lower))
+        let clamped = min(max(speed, domain.lowerBound), domain.upperBound)
+        return CGFloat((clamped - domain.lowerBound) / (domain.upperBound - domain.lowerBound))
     }
 
     var body: some View {
@@ -303,14 +385,14 @@ struct BodyAgeSpeedScale: View {
                     Capsule()
                         .fill(
                             LinearGradient(
-                                colors: [.green, .teal, .blue, .purple, .orange],
+                                colors: [AppPalette.green, AppPalette.teal, AppPalette.sky, AppPalette.purple, AppPalette.orange],
                                 startPoint: .leading,
                                 endPoint: .trailing
                             )
                         )
                         .frame(width: width, height: 8)
                         .position(x: width / 2, y: 8)
-                    // 1x 在标尺正中（-1x ~ 3x 的 50%），作为基准参考线。
+                    // 基准点在标尺正中（速度 1x / 差值 0 岁），作为参考线。
                     Capsule()
                         .fill(Color.primary.opacity(0.55))
                         .frame(width: 2, height: 14)
@@ -326,11 +408,11 @@ struct BodyAgeSpeedScale: View {
 
             if showLabels {
                 HStack {
-                    Text("-1x")
+                    Text(labels.0)
                     Spacer()
-                    Text("1x")
+                    Text(labels.1)
                     Spacer()
-                    Text("3x")
+                    Text(labels.2)
                 }
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.tertiary)
@@ -361,15 +443,15 @@ extension BodyAgeResult {
     var gapColor: Color {
         guard let gap = ageGap else { return .secondary }
         if abs(gap) < 0.05 { return .secondary }
-        return gap > 0 ? .orange : .green
+        return gap > 0 ? AppPalette.orangeText : AppPalette.greenText
     }
 
     var speedColor: Color {
         guard let level else { return .secondary }
         switch level {
-        case .younger: return .green
-        case .normal: return .blue
-        case .accelerated: return .orange
+        case .younger: return AppPalette.greenText
+        case .normal: return AppPalette.skyText
+        case .accelerated: return AppPalette.orangeText
         }
     }
 }

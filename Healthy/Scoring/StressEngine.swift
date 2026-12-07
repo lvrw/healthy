@@ -236,9 +236,11 @@ enum StressEngine {
         }
 
         // 正念分钟同样是清醒时段的累计量，按清醒窗口的阶段目标比较。
+        // 正念只作正面参考：达到阶段目标才按比例降低压力分；
+        // 没练或不足目标取中性 50 分，不抬升压力。
         if let mindful = MetricSanitizer.value(today.mindfulMinutes, in: MetricRange.mindfulMinutes),
            let target = DayProgress.stagedTarget(10, progress: context.activity) {
-            parts.append((0.30, ScoreSupport.clampScore(50 - 2 * (mindful - target))))
+            parts.append((0.30, ScoreSupport.clampScore(min(50, 50 - 2 * (mindful - target)))))
         }
 
         return ScoreSupport.weightedAverage(parts)

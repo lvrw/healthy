@@ -16,9 +16,28 @@ struct ActionDetailView: View {
     /// 逐日日历中被点击的日期，用于在日历内展开当日数值框；nil 表示未选中。
     @State private var selectedDay: CalendarDay?
     /// 顶部日期切换条选中的日期：饮水 / 咖啡因详情支持按天查看，所有当日数值跟随它。
-    @State private var selectedDate = DayKey.startOfDay(.now)
+    /// 初始值由 init 的 selectedDate 参数注入（行动页传当前选中日期），不写死今天。
+    @State private var selectedDate: Date
     /// 导航栏右上角齿轮打开的设置页。
     @State private var settingsSheet: ActionCardSheet?
+
+    /// 自定义 init：把行动页当前选中日期注入日期条初始值；
+    /// `selectedDate` 缺省为今天，洞察页等既有调用方无需改动。
+    init(
+        action: InsightAction,
+        days: [ActionDay],
+        entries: [ActionCardSheet] = [],
+        estimatedMaintenanceKcal: Double? = nil,
+        sleepMetrics: [DailyMetrics]? = nil,
+        selectedDate: Date = DayKey.startOfDay(.now)
+    ) {
+        self.action = action
+        self.days = days
+        self.entries = entries
+        self.estimatedMaintenanceKcal = estimatedMaintenanceKcal
+        self.sleepMetrics = sleepMetrics
+        _selectedDate = State(initialValue: DayKey.startOfDay(selectedDate))
+    }
 
     /// 喝水目标与「喝水配置」共用同一组偏好：配置页保存后本页立刻刷新，
     /// 标题、符合判定、逐日日历与等级分布都跟着新目标走。
@@ -114,8 +133,9 @@ struct ActionDetailView: View {
     }
 
     /// 「影响」徽标的语义色：积极影响绿、消极因素黄，与行动标签色相互独立。
+    /// P1-10：仅用于文字前景，改用加深变体，浅色白卡 / 深色卡均 ≥4.5:1。
     private var impactTint: Color {
-        impact?.isPositive == false ? Color.yellow : Color.green
+        impact?.isPositive == false ? AppPalette.yellowText : AppPalette.greenText
     }
 
     private var pointByKey: [String: ActionTrendPoint] {
@@ -165,7 +185,8 @@ struct ActionDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if supportsDaySwitch {
-                    ActionDayStrip(selectedDate: $selectedDate, tint: actionTint)
+                    // C2：与行动页顶部共用统一周历组件（选中 = 填充不描边）。
+                    WeekDayStrip(selectedDate: $selectedDate, tint: actionTint, showsWeekArrows: true)
                         .onChange(of: selectedDate) { _, newValue in
                             let key = DayKey.key(for: newValue)
                             withAnimation(.snappy) {
@@ -237,7 +258,7 @@ struct ActionDetailView: View {
                 .frame(width: 44, height: 44)
                 .background(
                     actionTint.opacity(0.1),
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous)
                 )
             VStack(alignment: .leading, spacing: 3) {
                 Text(displayTitle)
@@ -283,12 +304,13 @@ struct ActionDetailView: View {
     private func overLimitBanner(_ over: (current: Double, excess: Double)) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 15, weight: .semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(AppPalette.red)
             VStack(alignment: .leading, spacing: 2) {
                 Text("咖啡因已超出上限 \(Int(over.excess.rounded())) 毫克")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(AppPalette.red)
+                    // P1-10：原色 #F0677E 白底仅 3.02:1，文字改用加深变体（≥4.6:1）。
+                    .foregroundStyle(AppPalette.redText)
                 Text("\(isSelectedToday ? "今日" : selectedDate.formatted(.dateTime.month().day())) \(Int(over.current.rounded())) / \(Int(caffeineLimitMg.rounded())) 毫克")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -438,10 +460,10 @@ struct ActionDetailView: View {
                 isMet
                     ? actionTint.opacity(isSelected ? 0.22 : 0.13)
                     : (hasData ? Color.clear : Color.primary.opacity(0.025)),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                in: RoundedRectangle(cornerRadius: AppTheme.radius8, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: AppTheme.radius8, style: .continuous)
                     .stroke(
                         isSelected ? actionTint : (isToday ? actionTint.opacity(0.35) : Color.clear),
                         lineWidth: isSelected ? 1.5 : 1
@@ -482,7 +504,7 @@ struct ActionDetailView: View {
         let unit = day.point == nil ? "" : action.metricUnit
         return HStack(spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                RoundedRectangle(cornerRadius: AppTheme.radius8, style: .continuous)
                     .fill(actionTint.opacity(0.13))
                 Image(systemName: action.icon)
                     .font(.caption)
@@ -526,11 +548,11 @@ struct ActionDetailView: View {
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous)
                 .fill(actionTint.opacity(0.055))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous)
                 .stroke(actionTint.opacity(0.15), lineWidth: 0.5)
         )
     }

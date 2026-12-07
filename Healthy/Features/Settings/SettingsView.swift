@@ -86,6 +86,10 @@ struct SettingsView: View {
 /// 基础设置子页面：夜间模式（跟随系统 / 浅色 / 深色），切换后全 App 立即生效。
 struct BasicSettingsView: View {
     @AppStorage(AppAppearance.storageKey) private var appearance: AppAppearance = .system
+    /// O1 晨报 / 晚间回顾通知开关：默认关，打开时才请求通知授权。
+    @AppStorage(LocalNotificationScheduler.enabledDefaultsKey) private var briefingNotifications = false
+    @State private var briefingNotice: String?
+    @Environment(\.modelContext) private var context
 
     var body: some View {
         Form {
@@ -104,8 +108,39 @@ struct BasicSettingsView: View {
             } footer: {
                 Text("「跟随系统」会随 iPhone 的浅色 / 深色外观自动切换；手动选择浅色或深色后，App 内所有页面保持该外观。")
             }
+            Section {
+                Toggle(isOn: $briefingNotifications) {
+                    Label("每日摘要通知", systemImage: "bell.badge")
+                }
+            } header: {
+                Text("通知")
+            } footer: {
+                Text(briefingNotice ?? "每天 07:30 与 21:30 各一条本地通知，内容是最近一次同步的健康摘要（睡眠、身体状态、饮水）。详细解读仍以 App 内晨报为准。")
+            }
+            .onChange(of: briefingNotifications) { _, enabled in
+                Task { await handleBriefingToggle(enabled) }
+            }
         }
         .navigationTitle("基础设置")
+    }
+
+    /// 开关处理：打开时请求授权并立即排程；拒绝则回拨开关并提示。
+    /// 关闭时清空全部 pending 通知。
+    private func handleBriefingToggle(_ enabled: Bool) async {
+        guard enabled else {
+            briefingNotice = nil
+            await LocalNotificationScheduler.shared.disable()
+            return
+        }
+        let granted = await LocalNotificationScheduler.shared.requestAuthorization()
+        if granted {
+            let facts = BriefingNotificationFactsLoader.load(context: context)
+            await LocalNotificationScheduler.shared.reschedule(facts: facts)
+            briefingNotice = "已开启。每天 07:30 / 21:30 提醒；打开 App 或同步后会自动更新摘要内容。"
+        } else {
+            briefingNotifications = false
+            briefingNotice = "通知权限被拒绝。请到系统「设置 → 通知 → Healthy」开启后再试。"
+        }
     }
 }
 

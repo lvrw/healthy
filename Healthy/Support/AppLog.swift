@@ -106,11 +106,25 @@ final class AppLog: @unchecked Sendable {
     }
 
     /// 导出为可读文本，供系统分享面板发出去。
-    func exportText() -> String {
+    /// - parameter redacted: 默认 true，把日志正文里的健康数值替换为 ***。
+    ///   步数 / 饮水 / 热量属于个人健康数据，而这份文本会被分享面板整体发出，
+    ///   默认脱敏可避免无意泄露；需要原始数值排查时由调用方显式传 false。
+    ///   磁盘上的调试日志仍保留原文，仅本机可见，供诊断拉取。
+    func exportText(redacted: Bool = true) -> String {
         snapshot().map { entry in
-            "\(entry.time.formatted(.iso8601)) [\(entry.level.rawValue)] [\(entry.category)] \(entry.message)"
+            let message = redacted ? Self.redactNumbers(entry.message) : entry.message
+            return "\(entry.time.formatted(.iso8601)) [\(entry.level.rawValue)] [\(entry.category)] \(message)"
         }
         .joined(separator: "\n")
+    }
+
+    /// 把连续数字（含小数 / 千分位）替换成 ***，保留类别与上下文便于定位问题。
+    private static func redactNumbers(_ message: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #"[0-9]+(?:[.,][0-9]+)*"#) else {
+            return message
+        }
+        let range = NSRange(message.startIndex..., in: message)
+        return regex.stringByReplacingMatches(in: message, range: range, withTemplate: "***")
     }
 
     var fileSizeDescription: String {

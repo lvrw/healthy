@@ -117,7 +117,7 @@ struct GroupCoverImage: View {
                             .frame(width: 34, height: 34)
                             .background(
                                 Color(.systemBackground).opacity(0.72),
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                in: RoundedRectangle(cornerRadius: AppTheme.radius8, style: .continuous)
                             )
                         Spacer()
                     }
@@ -167,7 +167,7 @@ struct GroupCard: View {
             // 文字区
             VStack(alignment: .leading, spacing: 4) {
                 Text(group.name)
-                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .font(AppType.rounded(.subheadline, weight: .semibold))
                     .lineLimit(1)
                 Text("\(count) 种")
                     .font(.caption)
@@ -177,8 +177,8 @@ struct GroupCard: View {
             .padding(.horizontal, 12).padding(.vertical, 10)
         }
         .background(Color(.secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    in: RoundedRectangle(cornerRadius: AppTheme.radius20, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: AppTheme.radius20, style: .continuous))
         .shadow(color: .black.opacity(0.05), radius: 2, x: 0, y: 1)
     }
 }
@@ -362,7 +362,7 @@ struct FoodLibraryView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 14)
                     .background(AppPalette.greenSoft.opacity(0.15),
-                                in: RoundedRectangle(cornerRadius: 16))
+                                in: RoundedRectangle(cornerRadius: AppTheme.radius12))
                 }
                 .buttonStyle(.plain)
                 footer
@@ -375,7 +375,7 @@ struct FoodLibraryView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("我的营养库")
-                .font(.system(size: 28, weight: .bold, design: .rounded))
+                .font(AppType.rounded(.title))
             Text("\(mergedGroups.count) 个分组 · \(customFoods.count + frequentFoods.count) 种食物")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)

@@ -372,7 +372,12 @@ actor HealthKitService {
                 quantityType: HealthKitTypes.stepCount,
                 quantitySamplePredicate: predicate,
                 options: .cumulativeSum
-            ) { _, statistics, _ in
+            ) { _, statistics, error in
+                // P3：健康数据 / 系统错误不能吞成 nil。UI 仍按 nil 走「暂无数据」不崩，
+                // 但错误必须落到日志，才能区分「今天真没步数」和「查询被系统拒绝」。
+                if let error {
+                    appLog(.warning, "HealthKit", "今日步数查询失败：\(error.localizedDescription)")
+                }
                 continuation.resume(returning: statistics?.sumQuantity()?.doubleValue(for: .count()))
             }
             store.execute(query)
@@ -461,7 +466,11 @@ actor HealthKitService {
                 startComponents,
                 end: endComponents
             )
-            let query = HKActivitySummaryQuery(predicate: predicate) { _, summaries, _ in
+            let query = HKActivitySummaryQuery(predicate: predicate) { _, summaries, error in
+                // P3：与步数查询同理，系统错误记日志后仍返回 nil，避免回前台刷新把 UI 打崩。
+                if let error {
+                    appLog(.warning, "HealthKit", "今日活动摘要查询失败：\(error.localizedDescription)")
+                }
                 guard let summary = summaries?.first else {
                     continuation.resume(returning: nil)
                     return
@@ -741,7 +750,8 @@ actor HealthKitService {
     /// 查回本 App 写回 HealthKit 的某类样本（不限时间窗口，便于清理历史孤儿）。
     /// 没有同步标识的本 App 样本不参与对账，也不会被删除，避免误伤用户数据。
     private func appWrittenSamples(kind: String) async throws -> [HKQuantitySample] {
-        let all = try await allSamples(of: quantityType(for: kind))
+        // 只查带 syncIdentifier 的样本：写回样本必有此 key，避免全量扫历史再本地过滤。
+        let all = try await allSamples(of: quantityType(for: kind), syncIdentifierOnly: true)
         let appBundleID = Bundle.main.bundleIdentifier
         return all.compactMap { sample in
             guard let quantity = sample as? HKQuantitySample,
@@ -775,7 +785,8 @@ actor HealthKitService {
         let appBundleID = Bundle.main.bundleIdentifier
         var result: [HKQuantitySample] = []
         for type in relatedQuantityTypes(for: kind) {
-            let all = try await allSamples(of: type)
+            // 营养附属样本同样由本 App 写回并带 syncIdentifier，下推谓词缩小扫描范围。
+            let all = try await allSamples(of: type, syncIdentifierOnly: true)
             for case let sample as HKQuantitySample in all {
                 guard isSelfEchoSample(sample, appBundleID: appBundleID) else { continue }
                 let localID = WaterSyncMetadata.localID(
@@ -866,6 +877,45 @@ actor HealthKitService {
         try await deleteSamples(samples, uuids: Set(samples.map { $0.uuid.uuidString }))
     }
 
+    /// 写入前按 syncID 去重：对账器「缺失补写」分支直接遍历原始 local 数组，
+    /// 老数据 / 并发落下的两条同 syncID 记录都会进 toSave，导致健康 App 写两份样本、
+    /// 「写入 N 条」计数虚高。与 P1-5 的 dayKey 去重配套，保留 date 较新的一条；
+    /// 同时间则保留附带营养信息更完整的那条（咖啡因饮品）。
+    private static func deduplicatedWaterToSave(_ records: [WaterSyncRecord]) -> [WaterSyncRecord] {
+        var byID: [String: WaterSyncRecord] = [:]
+        var order: [String] = []
+        for record in records {
+            guard let existing = byID[record.syncID] else {
+                byID[record.syncID] = record
+                order.append(record.syncID)
+                continue
+            }
+            let isNewer = record.date > existing.date
+            let isRicher = record.date == existing.date
+                && existing.nutrition == nil && record.nutrition != nil
+            if isNewer || isRicher { byID[record.syncID] = record }
+        }
+        return order.compactMap { byID[$0] }
+    }
+
+    /// 膳食同理：按 syncID 合并 toSave，较新优先、同时间保留带原始备注的一条。
+    private static func deduplicatedMealToSave(_ records: [MealSyncRecord]) -> [MealSyncRecord] {
+        var byID: [String: MealSyncRecord] = [:]
+        var order: [String] = []
+        for record in records {
+            guard let existing = byID[record.syncID] else {
+                byID[record.syncID] = record
+                order.append(record.syncID)
+                continue
+            }
+            let isNewer = record.date > existing.date
+            let isRicher = record.date == existing.date
+                && (existing.note?.isEmpty ?? true) && !(record.note?.isEmpty ?? true)
+            if isNewer || isRicher { byID[record.syncID] = record }
+        }
+        return order.compactMap { byID[$0] }
+    }
+
     /// 全量对账：补齐离线期间漏写的打卡、删除本地已删的孤儿样本、清理重复样本，
     /// 以及按本地值修复金额不一致的记录。先删后写，保证同一 syncID 不会残留两份。
     @discardableResult
@@ -875,7 +925,9 @@ actor HealthKitService {
     ) async throws -> WaterSyncPlan {
         let samples = try await appWrittenSamples(kind: kind)
         let remote = remoteSamples(from: samples, kind: kind)
-        let plan = WaterSyncReconciler.reconcile(local: localRecords, remote: remote)
+        var plan = WaterSyncReconciler.reconcile(local: localRecords, remote: remote)
+        // 写入前按 syncID 去重：reconciler 的补写分支遍历原始 local，重复 syncID 会落两条。
+        plan.toSave = Self.deduplicatedWaterToSave(plan.toSave)
         guard !plan.isEmpty else { return plan }
         guard canWriteCheckIn(kind: kind) else { throw HealthKitError.writeAuthorizationRequired }
         // 需要整体替换 / 清理的 syncID：本地已删的孤儿，以及金额变化要重写的记录。
@@ -1054,7 +1106,9 @@ actor HealthKitService {
     func reconcileMeals(localRecords: [MealSyncRecord]) async throws -> MealSyncPlan {
         let written = try await allWrittenSamples(kind: "meal")
         let remote = remoteMealSamples(from: written)
-        let plan = MealSyncReconciler.reconcile(local: localRecords, remote: remote)
+        var plan = MealSyncReconciler.reconcile(local: localRecords, remote: remote)
+        // 写入前按 syncID 去重：与饮水对账同理，补写分支可能给出重复 syncID 的两条记录。
+        plan.toSave = Self.deduplicatedMealToSave(plan.toSave)
         guard !plan.isEmpty else { return plan }
         guard canWriteMeal() else { throw HealthKitError.writeAuthorizationRequired }
         // 需要整体替换 / 清理的 syncID：本地已删的孤儿，以及值变化要重写的记录。
@@ -1069,7 +1123,10 @@ actor HealthKitService {
                 kind: "meal"
             )
             guard let localID else { return false }
-            return purgeIDs.contains(localID) && deleteUUIDs.contains(sample.uuid.uuidString)
+            // 对齐饮水对账（上方 reconcileCheckIns）：孤儿 / 值变化按 syncID 命中，
+            // 纯重复样本 syncID 仍在本地区间里、只能按 plan.toDelete 的 uuid 命中。
+            // 原先 && 会让重复样本两个条件都落空，永远残留在健康 App 并重复计入营养。
+            return purgeIDs.contains(localID) || deleteUUIDs.contains(sample.uuid.uuidString)
         }
         try await deleteSamples(targets, uuids: Set(targets.map { $0.uuid.uuidString }))
         try await writeMealSamples(plan.toSave, remote: remote)
@@ -1259,11 +1316,23 @@ actor HealthKitService {
         }
     }
 
-    private func allSamples(of type: HKSampleType) async throws -> [HKSample] {
+    /// - parameter syncIdentifierOnly: 只取带 `HKMetadataKeySyncIdentifier` 的样本。
+    ///   打卡 / 膳食对账写回的样本都带这个 key，把过滤下推到 HealthKit 后
+    ///   不必每次打卡都用 HKObjectQueryNoLimit 全量扫历史再在本地筛。
+    ///   心情记录用的是自有 key（healthySyncID），必须保持默认 false，否则会漏掉历史样本。
+    private func allSamples(
+        of type: HKSampleType,
+        syncIdentifierOnly: Bool = false
+    ) async throws -> [HKSample] {
         try await withCheckedThrowingContinuation { continuation in
+            // predicateForObjects 只要求 key 存在，具体归属仍由调用方的
+            // isSelfEchoSample + WaterSyncMetadata.localID(from:kind:) 精确校验，不会误收他人样本。
+            let predicate = syncIdentifierOnly
+                ? HKQuery.predicateForObjects(withMetadataKey: HKMetadataKeySyncIdentifier)
+                : nil
             let query = HKSampleQuery(
                 sampleType: type,
-                predicate: nil,
+                predicate: predicate,
                 limit: HKObjectQueryNoLimit,
                 sortDescriptors: [NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)]
             ) { _, samples, error in
@@ -1561,6 +1630,8 @@ actor HealthKitService {
             case .male: male = true
             case .female: male = false
             case .notSet: note(Self.sexHint)
+            // 用户把生理性别设为「其他」：不套用男女参考区间，按未知处理（male 保持 nil）。
+            case .other: break
             @unknown default: break
             }
         } catch {

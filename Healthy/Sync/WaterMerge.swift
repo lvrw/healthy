@@ -1,11 +1,25 @@
 import Foundation
 import SwiftData
+import WidgetKit
 
 /// 最近一次打卡双向同步的结果，供设置页展示；只存本机偏好，不参与评分。
 @MainActor
 enum WaterSyncStatus {
     static let key = "healthy.waterSyncStatus"
     static let timeKey = "healthy.waterSyncStatusAt"
+    /// 本 App 刚写回健康 App 的时刻。HealthKit 观察回调会因这次写入被触发，
+    /// 但同一笔数据已经在打卡链里合并 / 重算过，回调里再跑一轮全量同步纯属重复。
+    private static let selfWriteKey = "healthy.waterSelfWriteAt"
+
+    static func markSelfWrite() {
+        UserDefaults.standard.set(Date.now.timeIntervalSince1970, forKey: selfWriteKey)
+    }
+
+    /// 观察回调距本 App 写回是否还在静默窗口内。
+    static func isRecentSelfWrite(window: TimeInterval = 8) -> Bool {
+        let value = UserDefaults.standard.double(forKey: selfWriteKey)
+        return value > 0 && Date.now.timeIntervalSince1970 - value < window
+    }
 
     static func set(_ message: String) {
         UserDefaults.standard.set(message, forKey: key)
@@ -26,10 +40,19 @@ enum WaterSyncStatus {
 /// 同步流程与「打卡即时刷新」共用同一份实现，避免两侧口径不一致。
 @MainActor
 enum WaterMerge {
-    /// 所有可回写的本地打卡，按 HealthKit 对账需要的形状返回。
-    /// 老版本留下来的记录没有 syncID，这里补齐并持久化，保证后续同步 ID 稳定。
-    static func localRecords(in context: ModelContext) throws -> [WaterSyncRecord] {
-        let checks = try context.fetch(FetchDescriptor<ActionCheckIn>())
+    /// 一次取数后的派生结果：打卡表只 fetch 一次，下游对账 / 合并全部复用这份内存数据。
+    private struct DerivedCheckIns {
+        var records: [WaterSyncRecord]
+        var meals: [MealSyncRecord]
+        var mealEntries: [MealEntry]
+        var mealChecks: [ActionCheckIn]
+        var needsSave: Bool
+    }
+
+    /// 从一批打卡派生出对账 / 合并需要的全部形状，不访问数据库。
+    /// 原先 merge 内 localRecords / mealRecords / mealEntries / 逐样饮水各 fetch 一次全表，
+    /// 打卡表随使用时长线性增长；改为取一次后内存分组复用。
+    private static func derive(from checks: [ActionCheckIn]) throws -> DerivedCheckIns {
         var needsSave = false
         var records: [WaterSyncRecord] = []
         for check in checks {
@@ -50,22 +73,16 @@ enum WaterMerge {
                 nutrition: nutrition
             ))
         }
-        if needsSave { try context.save() }
-        return records
-    }
 
-    /// 食物识别打卡的本地记录，按 HealthKit 膳食对账需要的形状返回。
-    /// 老记录没有 syncID 时在此补齐并持久化。
-    static func mealRecords(in context: ModelContext) throws -> [MealSyncRecord] {
-        let checks = try context.fetch(FetchDescriptor<ActionCheckIn>())
-        var records: [MealSyncRecord] = []
-        for check in checks where check.kindRaw == "meal" {
+        let mealChecks = checks.filter { $0.kindRaw == "meal" }
+        var meals: [MealSyncRecord] = []
+        for check in mealChecks {
             let id = check.ensureSyncID()
             let nutrition = check.nutritionJSON.flatMap { json -> IntakeNutrition? in
                 guard let data = json.data(using: .utf8) else { return nil }
                 return try? JSONDecoder().decode(IntakeNutrition.self, from: data)
             } ?? .zero
-            records.append(MealSyncRecord(
+            meals.append(MealSyncRecord(
                 syncID: id,
                 date: check.createdAt,
                 nutrition: nutrition,
@@ -74,16 +91,9 @@ enum WaterMerge {
                 kind: "meal"
             ))
         }
-        return records
-    }
 
-    /// 全部饮食打卡转成评分引擎的输入（含餐次与已存评分）。
-    /// 旧记录没有餐次时按 createdAt 推断；餐次/评分只在本地参与规律计算，不写回健康 App。
-    static func mealEntries(in context: ModelContext) throws -> [MealEntry] {
-        let checks = try context.fetch(
-            FetchDescriptor<ActionCheckIn>(predicate: #Predicate<ActionCheckIn> { $0.kindRaw == "meal" })
-        )
-        return checks.compactMap { check in
+        // 旧记录没有餐次时按 createdAt 推断；餐次/评分只在本地参与规律计算，不写回健康 App。
+        let entries = mealChecks.compactMap { check -> MealEntry? in
             guard let slot = check.mealSlot else { return nil }
             return MealEntry(
                 id: check.ensureSyncID(),
@@ -93,6 +103,48 @@ enum WaterMerge {
                 score: check.mealScore
             )
         }
+        return DerivedCheckIns(
+            records: records, meals: meals, mealEntries: entries,
+            mealChecks: mealChecks, needsSave: needsSave
+        )
+    }
+
+    /// 所有可回写的本地打卡，按 HealthKit 对账需要的形状返回。
+    /// 老版本留下来的记录没有 syncID，这里补齐并持久化，保证后续同步 ID 稳定。
+    /// 查询走 `LocalIntakeQuery.descriptor()`：排除食物照片列（打卡表里照片合计约 14.7MB），
+    /// 否则每次对账都会把全部 JPEG 读进内存。
+    static func localRecords(in context: ModelContext) throws -> [WaterSyncRecord] {
+        let derived = try derive(from: try context.fetch(LocalIntakeQuery.descriptor()))
+        if derived.needsSave { try context.save() }
+        return derived.records
+    }
+
+    /// 食物识别打卡的本地记录，按 HealthKit 膳食对账需要的形状返回。
+    static func mealRecords(in context: ModelContext) throws -> [MealSyncRecord] {
+        try derive(from: try context.fetch(LocalIntakeQuery.descriptor())).meals
+    }
+
+    /// 全部饮食打卡转成评分引擎的输入（含餐次与已存评分）。
+    static func mealEntries(in context: ModelContext) throws -> [MealEntry] {
+        try derive(from: try context.fetch(LocalIntakeQuery.descriptor())).mealEntries
+    }
+
+    /// 旧记录补 syncID 的一次性迁移。
+    ///
+    /// 打卡页每次打开都调 `localRecords` 会白白扫一遍打卡表，而「缺 syncID」只在旧版本数据上出现；
+    /// 这里用版本号标记只在首次进入扫一次，之后打卡页只需要按 dayKey + kind 查当天几行。
+    private static let backfillVersionKey = "healthy.waterMerge.backfillVersion"
+    private static let backfillVersion = 1
+
+    static func backfillSyncIDsIfNeeded(in context: ModelContext) {
+        guard UserDefaults.standard.integer(forKey: backfillVersionKey) < backfillVersion else { return }
+        do {
+            let derived = try derive(from: try context.fetch(LocalIntakeQuery.descriptor()))
+            if derived.needsSave { try context.save() }
+            UserDefaults.standard.set(backfillVersion, forKey: backfillVersionKey)
+        } catch {
+            // 失败不写标记，下次进入再试。
+        }
     }
 
     /// 把「本 App 打卡量」与「健康 App 同步来的外部量」合并成总量字段。
@@ -100,7 +152,12 @@ enum WaterMerge {
     /// - 两边数据相加而非互相覆盖，外部量权威在健康 App，打卡权威在本 App；
     /// - 删除打卡后重新合并会清掉本地量，不会留下幽灵总量。
     static func merge(into context: ModelContext, calendar: Calendar = .current) throws {
-        let records = try localRecords(in: context)
+        // 打卡表只 fetch 一次，下面 records / meals / mealEntries / 逐样饮水全部复用这份数据。
+        // 同样走轻量列查询：汇总只需要业务字段，不需要食物照片。
+        let checks = try context.fetch(LocalIntakeQuery.descriptor())
+        let derived = try derive(from: checks)
+        if derived.needsSave { try context.save() }
+        let records = derived.records
         var waterByDay: [String: Double] = [:]
         var caffeineByDay: [String: Double] = [:]
         var datesByDay: [String: Date] = [:]
@@ -119,7 +176,7 @@ enum WaterMerge {
         /// 食物识别：按天聚合营养。咖啡因随识别结果一起进入评分总量；
         // 其余指标只留本地记录，健康 App 回写仍走 MealSyncReconciler 的 9 类样本
         //（7 类膳食营养 + 水 + 咖啡因）。
-        let meals = try mealRecords(in: context)
+        let meals = derived.meals
         var mealEnergy: [String: Double] = [:]
         var mealCarbs: [String: Double] = [:]
         var mealProtein: [String: Double] = [:]
@@ -144,9 +201,7 @@ enum WaterMerge {
         }
         // 按逐样食材过滤饮水：按克记的饭菜（咖啡蛋糕、茶叶蛋、水煮鱼…）即使名字里有饮品词，
         // 或营养字段里残留了食物含水量，都不计入饮水；旧记录无分项时用 mealItemsForDisplay 兜底。
-        let mealChecksForWater = try context.fetch(
-            FetchDescriptor<ActionCheckIn>(predicate: #Predicate<ActionCheckIn> { $0.kindRaw == "meal" })
-        )
+        let mealChecksForWater = derived.mealChecks
         for check in mealChecksForWater {
             let key = DayKey.key(for: check.createdAt, calendar: calendar)
             for item in check.mealItemsForDisplay where DrinkIntakeEstimator.isDrink(item) {
@@ -156,7 +211,7 @@ enum WaterMerge {
 
         // 餐次 / 每餐评分 / 规律饮食：按打卡时间归类，规律判断需要近 7 天数据，
         // 因此对「每一天」都基于全量打卡算一次，避免只算今天导致历史日缺值。
-        let mealChecks = try mealEntries(in: context)
+        let mealChecks = derived.mealEntries
         let scoringConfig = ScoringConfig()
         var mealDayKeys = Set(mealEnergy.keys)
         // 咖啡因饮品的营养成分同样属于「饮食」：拿铁的热量 / 碳蛋脂等并入当日饮食汇总，
@@ -194,7 +249,10 @@ enum WaterMerge {
         }
 
         let rows = try context.fetch(FetchDescriptor<DailyMetrics>())
-        var rowsByKey = Dictionary(uniqueKeysWithValues: rows.map { ($0.dayKey, $0) })
+        // 重复 dayKey 不能 trap：并发同步可能落两行同一天，保留 updatedAt 较新的一条。
+        var rowsByKey = Dictionary(rows.map { ($0.dayKey, $0) }) { current, incoming in
+            incoming.updatedAt >= current.updatedAt ? incoming : current
+        }
         let allKeys = Set(rowsByKey.keys)
             .union(waterByDay.keys)
             .union(caffeineByDay.keys)
@@ -289,6 +347,15 @@ enum WaterMerge {
             row.updatedAt = .now
         }
         try context.save()
+
+        // O2：把今日饮水的合并结果写给主屏小组件（App Group，口径与 waterTotalMl 一致），
+        // 并主动刷新时间线。目标与行动页 / 评分层同一组偏好（IntakeGoal 单一数据源）。
+        let todayKey = DayKey.key(for: DayKey.startOfDay(.now), calendar: calendar)
+        WidgetWaterData.store(
+            todayMl: rowsByKey[todayKey]?.waterTotalMl,
+            targetMl: IntakeGoal.waterTargetMl()
+        )
+        WidgetCenter.shared.reloadAllTimelines()
     }
 }
 
@@ -325,7 +392,10 @@ enum WaterCheckInSync {
         } catch {
             WaterSyncStatus.set("写回健康 App 失败：\(error.localizedDescription)")
         }
-        await refresh(context: context, calendar: calendar)
+        // 标记本次写回：紧随其后的 HealthKit 观察回调由 AppModel 据此跳过，
+        // 避免同一笔打卡再做一轮全量合并 + 全量重算。
+        WaterSyncStatus.markSelfWrite()
+        await refreshAfterCheckInAnimation(context: context, calendar: calendar)
     }
 
     static func remove(
@@ -342,7 +412,23 @@ enum WaterCheckInSync {
             } catch {
                 WaterSyncStatus.set("同步删除失败：\(error.localizedDescription)")
             }
+            WaterSyncStatus.markSelfWrite()
         }
+        await refreshAfterCheckInAnimation(context: context, calendar: calendar)
+    }
+
+    /// 打卡页上方的水杯 / 咖啡豆有 0.4s 进度动画。写回健康 App 后若立刻
+    /// `merge`（全表 fetch + save）＋ `recomputeAll`（全表快照），主线程被占住，
+    /// 动画掉帧，用户看到的就是「点 +300ml 上方图片卡一下」。
+    /// 这里先让出动画时长，播完再合并与重算：本地记录在 add() 里已先落库并刷新，
+    /// 杯子数字和总量是即时的，延后的只是全量对账与评分。
+    private static func refreshAfterCheckInAnimation(
+        context: ModelContext,
+        calendar: Calendar
+    ) async {
+        try? await Task.sleep(for: .milliseconds(450))
+        let trace = PerformanceTrace.shared.begin("打卡页 · 动画后合并与重算", category: .sync)
+        defer { PerformanceTrace.shared.end(trace) }
         await refresh(context: context, calendar: calendar)
     }
 

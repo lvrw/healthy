@@ -113,14 +113,15 @@ final class ChatService {
                 apiKey: apiKey,
                 provider: settings.provider
             )
+            // 引用载荷的 fetch + Baseline + payload 构建在后台完成，主线程只做落库 / 发消息。
+            let payloadJSON = await BriefingService.payloadJSONAsync(context: context, dayKey: dayKey)
             let messages = ChatPromptBuilder.requestMessages(
-                payloadJSON: referencePayload(dayKey: dayKey),
+                payloadJSON: payloadJSON,
                 history: history,
                 question: question
             )
 
             var accumulated = ""
-            var needsFallback = false
             do {
                 let stream = await client.stream(
                     configuration: configuration,
@@ -139,7 +140,14 @@ final class ChatService {
                     }
                 }
                 if accumulated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    needsFallback = true
+                    // 空流不再改走 complete()：那是一次全新的计费请求，会双扣 token。
+                    // 限流 / 超时 / 网络失败同样不重发，直接把失败态暴露给用户。
+                    markError(
+                        row: row, replyID: replyID,
+                        error: LLMError(kind: .empty, message: "本次没有生成内容，请稍后重试"),
+                        preserveContent: false
+                    )
+                    return
                 }
             } catch is CancellationError {
                 // 页面退出导致取消时也要收尾，否则气泡会永远停在「深度思考中」。
@@ -151,30 +159,11 @@ final class ChatService {
                 )
                 return
             } catch {
-                if accumulated.isEmpty {
-                    // 服务端不支持 SSE / 只返回了思考内容：改用一次性请求回放。
-                    needsFallback = true
-                } else {
-                    // 已有内容时不再发起第二次计费请求，保留已生成部分。
-                    flush(accumulated, row: row, replyID: replyID, status: .failed)
-                    markError(row: row, replyID: replyID, error: error, preserveContent: true)
-                    return
-                }
-            }
-
-            if needsFallback {
-                let content = try await client.complete(
-                    configuration: configuration,
-                    messages: messages,
-                    maxTokens: 600,
-                    jsonMode: false
-                )
-                // 一次性回复按句逐条追加，保证视觉上仍是「逐句生成」。
-                for sentence in SentenceSplitter.split(content) {
-                    accumulated += sentence
-                    flush(accumulated, row: row, replyID: replyID, status: .streaming)
-                    try? await Task.sleep(for: .milliseconds(160))
-                }
+                // 不自动重发：429 / 超时 / 网络失败时请求可能已在服务端计费，
+                // 二次 complete() 会双扣。已有内容保留，只把状态标为失败。
+                flush(accumulated, row: row, replyID: replyID, status: .failed)
+                markError(row: row, replyID: replyID, error: error, preserveContent: true)
+                return
             }
 
             update(row, messageID: replyID) { message in

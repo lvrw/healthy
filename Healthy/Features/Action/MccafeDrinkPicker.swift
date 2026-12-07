@@ -17,14 +17,14 @@ struct MccafeQuickActionButton: View {
             VStack(spacing: 2) {
                 HStack(spacing: 4) {
                     Image(systemName: "cup.and.saucer.fill")
-                        .font(.system(size: 10))
+                        .font(AppType.tiny)
                     Text("麦咖啡")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(AppType.small.weight(.semibold))
                 }
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
                 Text("选产品")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(AppType.tiny.weight(.medium))
                     .opacity(0.85)
             }
             .foregroundStyle(.white)
@@ -167,7 +167,7 @@ struct MccafeDrinkPickerView: View {
                 Text("≈ \(Self.number(caffeine)) mg")
                     .font(.caption.weight(.semibold))
                     .monospacedDigit()
-                    .foregroundStyle(Color(red: 0.663, green: 0.455, blue: 0.310))
+                    .foregroundStyle(AppPalette.coffeeText)
             } else {
                 // 无咖啡因饮品：同样可点，直接按 0mg 打卡记录营养 / 含水量。
                 Text("无咖啡因")

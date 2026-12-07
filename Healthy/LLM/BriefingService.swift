@@ -9,6 +9,74 @@ final class BriefingService {
     private let keychain: KeychainStore
     private let calendar: Calendar
 
+    // MARK: - 后台计算输入
+    // SwiftData @Model 不可跨并发域，主线程先取成下面这些 Sendable 快照，
+    // Baseline / payload / SHA256 再丢到后台线程，主线程只负责落库。
+
+    private struct PayloadDay: Sendable {
+        let dayKey: String
+        let date: Date
+        let snapshot: DailySnapshot
+        let hrvLatest: Double?
+    }
+
+    private struct PayloadScore: Sendable {
+        let dayKey: String
+        let date: Date
+        let readiness: Double?
+        let stress: Double?
+        let readinessComponentsJSON: String?
+        let stressComponentsJSON: String?
+        let completeness: Int
+        let missing: String
+        let confidenceRaw: String
+
+        init(_ score: DailyScore) {
+            dayKey = score.dayKey
+            date = score.date
+            readiness = score.readiness
+            stress = score.stress
+            readinessComponentsJSON = score.readinessComponentsJSON
+            stressComponentsJSON = score.stressComponentsJSON
+            completeness = score.completeness
+            missing = score.missing
+            confidenceRaw = score.confidenceRaw
+        }
+    }
+
+    private struct PayloadInput: Sendable {
+        let day: PayloadDay
+        let snapshots: [DailySnapshot]
+        let history: [DailySnapshot]
+        let score: PayloadScore?
+        let scores: [PayloadScore]
+        let calendar: Calendar
+        let now: Date
+    }
+
+    /// 从主线程取到的 model 对象组装纯值输入；必须在主线程调用（访问 SwiftData）。
+    private func payloadInput(
+        dayKey: String,
+        metrics: [DailyMetrics],
+        index: Int,
+        allScores: [DailyScore]
+    ) -> PayloadInput {
+        let today = metrics[index]
+        let scores = allScores.map(PayloadScore.init)
+        return PayloadInput(
+            day: PayloadDay(
+                dayKey: today.dayKey, date: today.date,
+                snapshot: today.snapshot, hrvLatest: today.hrvLatest
+            ),
+            snapshots: metrics.map(\.snapshot),
+            history: metrics[..<index].map(\.snapshot),
+            score: scores.first { $0.dayKey == dayKey },
+            scores: scores,
+            calendar: calendar,
+            now: Date()
+        )
+    }
+
     init(
         context: ModelContext,
         client: LLMClient = LLMClient(),
@@ -38,30 +106,38 @@ final class BriefingService {
             throw LLMError(kind: .notConfigured, message: "请先在设置中填写 API Key")
         }
 
+        // 主线程只取 SwiftData 快照；Baseline / payload / SHA256 挪到后台，
+        // 避免生成简报时数百毫秒的计算卡住主线程。
         let metrics = try context.fetch(FetchDescriptor<DailyMetrics>(sortBy: [SortDescriptor(\.date)]))
         guard let index = metrics.firstIndex(where: { $0.dayKey == dayKey }) else {
             throw LLMError(kind: .insufficientData, message: "这一天没有健康数据")
         }
-        let today = metrics[index]
-        let snapshot = today.snapshot
-        let history = metrics[..<index].map(\.snapshot)
-        let baseline = Baseline.compute(history: history, today: snapshot, calendar: calendar)
-        guard baseline.baselineDays >= 3 else {
+        let allScores = try context.fetch(FetchDescriptor<DailyScore>())
+        let input = payloadInput(dayKey: dayKey, metrics: metrics, index: index, allScores: allScores)
+
+        let computed: (json: String, hash: String)? = await Task.detached(priority: .userInitiated) {
+            let baseline = Baseline.compute(
+                history: input.history, today: input.day.snapshot, calendar: input.calendar
+            )
+            guard baseline.baselineDays >= 3 else { return nil }
+            let payload = Self.makePayload(
+                today: input.day,
+                snapshots: input.snapshots,
+                history: input.history,
+                baseline: baseline,
+                score: input.score,
+                allScores: input.scores,
+                calendar: input.calendar,
+                now: input.now
+            )
+            guard let json = try? payload.jsonString() else { return nil }
+            return (json, Self.sha256Hex(json))
+        }.value
+        guard let computed else {
             throw LLMError(kind: .insufficientData, message: "个人基线还在积累，至少需要 3 天数据")
         }
-
-        let allScores = try context.fetch(FetchDescriptor<DailyScore>())
-        let score = allScores.first { $0.dayKey == dayKey }
-        let payload = makePayload(
-            today: today,
-            metrics: metrics,
-            history: history,
-            baseline: baseline,
-            score: score,
-            allScores: allScores
-        )
-        let payloadJSON = try payload.jsonString()
-        let inputHash = Self.sha256Hex(payloadJSON)
+        let payloadJSON = computed.json
+        let inputHash = computed.hash
 
         let existing = try reportRow(for: dayKey)
         if !force, let existing, existing.status == .success, existing.payloadJSON != nil {
@@ -117,17 +193,20 @@ final class BriefingService {
         guard let index = metrics.firstIndex(where: { $0.dayKey == dayKey }) else {
             throw LLMError(kind: .insufficientData, message: "这一天没有健康数据")
         }
-        let today = metrics[index]
-        let history = metrics[..<index].map(\.snapshot)
-        let baseline = Baseline.compute(history: history, today: today.snapshot, calendar: calendar)
         let allScores = try context.fetch(FetchDescriptor<DailyScore>())
-        let payload = makePayload(
-            today: today,
-            metrics: metrics,
-            history: history,
+        let input = payloadInput(dayKey: dayKey, metrics: metrics, index: index, allScores: allScores)
+        let baseline = Baseline.compute(
+            history: input.history, today: input.day.snapshot, calendar: input.calendar
+        )
+        let payload = Self.makePayload(
+            today: input.day,
+            snapshots: input.snapshots,
+            history: input.history,
             baseline: baseline,
-            score: allScores.first { $0.dayKey == dayKey },
-            allScores: allScores
+            score: input.score,
+            allScores: input.scores,
+            calendar: input.calendar,
+            now: input.now
         )
         let json = try payload.jsonString()
         guard let data = json.data(using: .utf8),
@@ -143,33 +222,78 @@ final class BriefingService {
         return string
     }
 
+    /// 聊天引用载荷：主线程取快照，Baseline + payload + JSON 在后台算。
+    /// ChatService 每次发消息都要这份数据，原先在主线程全量 fetch + 聚合会卡住输入。
+    static func payloadJSONAsync(
+        context: ModelContext,
+        dayKey: String,
+        calendar: Calendar = .current
+    ) async -> String? {
+        guard let metrics = try? context.fetch(
+            FetchDescriptor<DailyMetrics>(sortBy: [SortDescriptor(\.date)])
+        ), let index = metrics.firstIndex(where: { $0.dayKey == dayKey }) else { return nil }
+        let allScores = (try? context.fetch(FetchDescriptor<DailyScore>())) ?? []
+        let today = metrics[index]
+        let scores = allScores.map(PayloadScore.init)
+        let input = PayloadInput(
+            day: PayloadDay(
+                dayKey: today.dayKey, date: today.date,
+                snapshot: today.snapshot, hrvLatest: today.hrvLatest
+            ),
+            snapshots: metrics.map(\.snapshot),
+            history: metrics[..<index].map(\.snapshot),
+            score: scores.first { $0.dayKey == dayKey },
+            scores: scores,
+            calendar: calendar,
+            now: Date()
+        )
+        return await Task.detached(priority: .utility) {
+            let baseline = Baseline.compute(
+                history: input.history, today: input.day.snapshot, calendar: input.calendar
+            )
+            let payload = Self.makePayload(
+                today: input.day,
+                snapshots: input.snapshots,
+                history: input.history,
+                baseline: baseline,
+                score: input.score,
+                allScores: input.scores,
+                calendar: input.calendar,
+                now: input.now
+            )
+            return try? payload.jsonString()
+        }.value
+    }
+
     private func reportRow(for dayKey: String) throws -> DailyReport? {
         let all = try context.fetch(FetchDescriptor<DailyReport>())
         return all.first { $0.dayKey == dayKey }
     }
 
-    private func makePayload(
-        today: DailyMetrics,
-        metrics: [DailyMetrics],
+    /// 纯计算，运行于后台线程：只接收 Sendable 快照，不触碰 SwiftData model。
+    private nonisolated static func makePayload(
+        today: PayloadDay,
+        snapshots: [DailySnapshot],
         history: [DailySnapshot],
         baseline: BaselineResult,
-        score: DailyScore?,
-        allScores: [DailyScore]
+        score: PayloadScore?,
+        allScores: [PayloadScore],
+        calendar: Calendar,
+        now: Date
     ) -> BriefingPayload {
         let snapshot = today.snapshot
-        let now = Date()
         let config = ScoringConfig()
         // 今天尚未过完时，把真实清醒 / 日光窗口与各指标的阶段目标一并交给模型，
         // 避免它在清晨把「还没来得及喝水、运动」写成全天结论。
         let dayContext = DayProgress.context(
             for: today.date, today: snapshot, history: history, now: now, calendar: calendar
         )
-        let readinessComponents = decode(ReadinessComponents.self, from: score?.readinessComponentsJSON)
-        let stressComponents = decode(StressComponents.self, from: score?.stressComponentsJSON)
-        let missing = score.map { missingLabels($0) } ?? []
+        let readinessComponents = Self.decode(ReadinessComponents.self, from: score?.readinessComponentsJSON)
+        let stressComponents = Self.decode(StressComponents.self, from: score?.stressComponentsJSON)
+        let missing = score.map { Self.missingLabels($0) } ?? []
 
         let weekStart = DayKey.addingDays(-6, to: today.date, calendar: calendar)
-        let weekSnapshots = metrics.filter { $0.date >= weekStart }.map(\.snapshot)
+        let weekSnapshots = snapshots.filter { $0.date >= weekStart }
         let weekKeys = Set(weekSnapshots.map(\.dayKey))
         let sleepAvg = ScoreSupport.mean(
             weekSnapshots.compactMap { MetricSanitizer.value($0.sleepTotalH, in: MetricRange.sleepHours) }
@@ -287,7 +411,7 @@ final class BriefingService {
             ),
             caveats: caveats,
             fitness: .init(
-                vo2max: PayloadNumber.rounded(latestVO2(today: today, history: history, calendar: calendar)),
+                vo2max: PayloadNumber.rounded(Self.latestVO2(today: snapshot, history: history, calendar: calendar)),
                 vo2maxBaseline: PayloadNumber.rounded(baseline.vo2Max?.mean),
                 walkingSpeedKmh: PayloadNumber.rounded(snapshot.walkingSpeedMps.map { $0 * 3.6 }),
                 walkingSteadinessPct: PayloadNumber.rounded(snapshot.walkingSteadinessPct),
@@ -360,26 +484,34 @@ final class BriefingService {
         )
     }
 
-    private func latestVO2(today: DailyMetrics, history: [DailySnapshot], calendar: Calendar) -> Double? {
+    private nonisolated static func latestVO2(
+        today: DailySnapshot, history: [DailySnapshot], calendar: Calendar
+    ) -> Double? {
         let cutoff = DayKey.addingDays(-28, to: calendar.startOfDay(for: today.date), calendar: calendar)
-        return (history + [today.snapshot])
+        return (history + [today])
             .filter { $0.date >= cutoff }
             .sorted { $0.date < $1.date }
             .last { MetricSanitizer.value($0.vo2Max, in: MetricRange.vo2Max) != nil }?
             .vo2Max
     }
 
-    private func missingLabels(_ score: DailyScore) -> [String] {
+    private nonisolated static func missingLabels(_ score: PayloadScore) -> [String] {
         guard !score.missing.isEmpty else { return [] }
         return score.missing.components(separatedBy: "、").filter { !$0.isEmpty }
     }
 
-    private func decode<T: Decodable>(_ type: T.Type, from json: String?) -> T? {
+    /// 分项 JSON 解析失败不再静默吞：计数告警，便于定位哪类分项数据写坏。
+    private nonisolated static func decode<T: Decodable>(_ type: T.Type, from json: String?) -> T? {
         guard let json, let data = json.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(type, from: data)
+        do {
+            return try JSONDecoder().decode(type, from: data)
+        } catch {
+            appLog(.warning, "Briefing", "分项 \(String(describing: type)) 解析失败：\(error.localizedDescription)")
+            return nil
+        }
     }
 
-    private static func sha256Hex(_ text: String) -> String {
+    private nonisolated static func sha256Hex(_ text: String) -> String {
         SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 }

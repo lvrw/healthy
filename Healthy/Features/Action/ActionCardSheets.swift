@@ -93,9 +93,9 @@ struct ActionEntryBar: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: entry.icon)
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(AppType.tiny.weight(.semibold))
                         Text(entry.label)
-                            .font(.system(size: 13, weight: .medium))
+                            .font(AppType.small.weight(.medium))
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                     }
@@ -143,88 +143,6 @@ struct ActionCardSheetPage: View {
     }
 }
 
-/// 详情页日期切换条：一周 7 天 + 左右切换整周，最右侧不会超过今天。
-struct ActionDayStrip: View {
-    @Binding var selectedDate: Date
-    var tint: Color = AppPalette.greenDeep
-
-    private var calendar: Calendar { .current }
-    private var today: Date { DayKey.startOfDay(.now) }
-
-    /// 选中日期所在周的周一 → 周日。
-    private var weekDates: [Date] {
-        let weekday = calendar.component(.weekday, from: selectedDate)
-        let offsetToMonday = (weekday + 5) % 7
-        let monday = DayKey.addingDays(-offsetToMonday, to: DayKey.startOfDay(selectedDate))
-        return (0..<7).map { DayKey.addingDays($0, to: monday) }
-    }
-
-    /// 当前周是否已经包含今天：包含时不能再往后翻。
-    private var isCurrentWeek: Bool {
-        weekDates.contains { $0 >= today }
-    }
-
-    private let weekdays = ["一", "二", "三", "四", "五", "六", "日"]
-
-    var body: some View {
-        HStack(spacing: 4) {
-            arrow("chevron.left", disabled: false) {
-                selectedDate = DayKey.addingDays(-7, to: selectedDate)
-            }
-            ForEach(Array(weekDates.enumerated()), id: \.element) { index, date in
-                dayButton(date, weekday: weekdays[index])
-                    .frame(maxWidth: .infinity)
-            }
-            arrow("chevron.right", disabled: isCurrentWeek) {
-                selectedDate = DayKey.addingDays(7, to: selectedDate)
-            }
-        }
-        .padding(.vertical, 2)
-    }
-
-    private func dayButton(_ date: Date, weekday: String) -> some View {
-        let isSelected = calendar.isDate(date, inSameDayAs: selectedDate)
-        let isToday = calendar.isDate(date, inSameDayAs: today)
-        return Button {
-            selectedDate = DayKey.startOfDay(date)
-        } label: {
-            VStack(spacing: 3) {
-                Text(isToday ? "今" : weekday)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(isSelected ? tint : Color.secondary)
-                Text(date.formatted(.dateTime.day()))
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(isSelected ? tint : Color.primary)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 42)
-            .background(
-                isSelected ? tint.opacity(0.14) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(isSelected ? tint.opacity(0.55) : Color.clear, lineWidth: 1)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(date.formatted(.dateTime.month().day()))
-        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-    }
-
-    private func arrow(_ systemName: String, disabled: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: systemName)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(disabled ? Color.secondary.opacity(0.3) : Color.secondary)
-                .frame(width: 26, height: 42)
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-    }
-}
-
 /// 行动页「喝水 / 咖啡因记录」直达页：健康 App 当日全量样本 + 本 App 打卡，按同步 ID 去重，
 /// 与打卡页底部的「当日记录」共用同一套取值与删除口径，但不需要先进入打卡页。
 struct IntakeRecordsSheet: View {
@@ -232,29 +150,17 @@ struct IntakeRecordsSheet: View {
     let date: Date
 
     @Environment(\.modelContext) private var context
-    @Query private var allChecks: [ActionCheckIn]
+
+    /// 本 App 当天该类型打卡；按 dayKey + kind 谓词查询，不再全表读打卡表（含食物照片 blob）。
+    @State private var localEntries: [IntakeEntry] = []
 
     /// 健康 App 当天该类型的全部逐条样本。
     @State private var remoteEntries: [IntakeEntry] = []
     @State private var healthKitNotice: String?
+    /// 详情记录页直接新增：拉起打卡页，不必退回底部 ➕ 多走几步。
+    @State private var showAddSheet = false
 
     private var key: String { DayKey.key(for: date) }
-
-    /// 本 App 本地打卡；老数据缺 syncID 时由 load() 先补齐。
-    private var localEntries: [IntakeEntry] {
-        allChecks
-            .filter { $0.dayKey == key && $0.kindRaw == kind.rawValue }
-            .compactMap { check in
-                guard let syncID = check.syncID, !syncID.isEmpty else { return nil }
-                return IntakeEntry(
-                    id: "local-\(syncID)",
-                    date: check.createdAt,
-                    amount: check.amount,
-                    origin: .local,
-                    syncID: syncID
-                )
-            }
-    }
 
     private var entries: [IntakeEntry] {
         IntakeEntryMerger.merge(remote: remoteEntries, local: localEntries)
@@ -265,17 +171,23 @@ struct IntakeRecordsSheet: View {
             kind: kind,
             date: date,
             entries: entries,
-            notice: healthKitNotice
-        ) { entry in
-            delete(entry)
+            notice: healthKitNotice,
+            onDelete: { entry in
+                delete(entry)
+            },
+            onAdd: { showAddSheet = true }
+        )
+        .sheet(isPresented: $showAddSheet) {
+            ActionCheckInSheet(kind: kind, date: date)
         }
         .task { await load() }
     }
 
-    /// 与 ActionCheckInSheet 一致：先补齐老打卡的同步 ID，再读健康 App 当日样本。
+    /// 与 ActionCheckInSheet 一致：先补齐老打卡的同步 ID（首次才扫全表），再读健康 App 当日样本。
     @MainActor
     private func load() async {
-        _ = try? WaterMerge.localRecords(in: context)
+        WaterMerge.backfillSyncIDsIfNeeded(in: context)
+        refreshLocalEntries()
         let service = HealthKitService()
         do {
             remoteEntries = try await service.fetchIntakeEntries(kind: kind.rawValue, day: date)
@@ -286,6 +198,12 @@ struct IntakeRecordsSheet: View {
         }
     }
 
+    /// 只查当天 + 当前类型的本地打卡。
+    @MainActor
+    private func refreshLocalEntries() {
+        localEntries = LocalIntakeQuery.entries(dayKey: key, kindRaw: kind.rawValue, in: context)
+    }
+
     /// 删除本 App 打卡（含咖啡因饮品联动生成的喝水记录），并同步移除健康 App 回写样本。
     private func delete(_ entry: IntakeEntry) {
         guard let syncID = entry.syncID,
@@ -293,16 +211,15 @@ struct IntakeRecordsSheet: View {
         let linkedWaterSyncID = syncKind == .caffeine
             ? ActionCheckIn.linkedWaterSyncID(for: syncID)
             : nil
-        let local = allChecks.first(where: {
-            $0.dayKey == key && $0.kindRaw == kind.rawValue && $0.syncID == syncID
-        })
-        let waterLocal = linkedWaterSyncID.flatMap { wid in
-            allChecks.first(where: {
-                $0.dayKey == key && $0.kindRaw == SyncableCheckInKind.water.rawValue && $0.syncID == wid
-            })
+        if let local = firstCheck(syncID: syncID) {
+            context.delete(local)
+            try? context.save()
         }
-        if let local { context.delete(local); try? context.save() }
-        if let waterLocal { context.delete(waterLocal); try? context.save() }
+        if let linkedWaterSyncID, let waterLocal = firstCheck(syncID: linkedWaterSyncID) {
+            context.delete(waterLocal)
+            try? context.save()
+        }
+        refreshLocalEntries()
         Task {
             await WaterCheckInSync.remove(syncID: syncID, kind: syncKind.rawValue, context: context)
             if let linkedWaterSyncID {
@@ -314,6 +231,15 @@ struct IntakeRecordsSheet: View {
             }
             await load()
         }
+    }
+
+    /// 按 syncID 取一条打卡（谓词下推，不带照片列）。
+    @MainActor
+    private func firstCheck(syncID: String) -> ActionCheckIn? {
+        let descriptor = LocalIntakeQuery.descriptor(
+            predicate: #Predicate { $0.syncID == syncID }
+        )
+        return try? context.fetch(descriptor).first
     }
 }
 

@@ -17,14 +17,14 @@ struct LuckinQuickActionButton: View {
             VStack(spacing: 2) {
                 HStack(spacing: 4) {
                     Image(systemName: "mug.fill")
-                        .font(.system(size: 10))
+                        .font(AppType.tiny)
                     Text("瑞幸咖啡")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(AppType.small.weight(.semibold))
                 }
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
                 Text("选产品")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(AppType.tiny.weight(.medium))
                     .opacity(0.85)
             }
             .foregroundStyle(.white)
@@ -46,7 +46,7 @@ struct DrinkSearchField: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 14, weight: .medium))
+                .font(AppType.body.weight(.medium))
                 .foregroundStyle(.secondary)
             TextField(prompt, text: $text)
                 .font(.subheadline)
@@ -56,7 +56,7 @@ struct DrinkSearchField: View {
             if !text.isEmpty {
                 Button { text = "" } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 15))
+                        .font(AppType.body)
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
@@ -112,7 +112,7 @@ struct LuckinDrinkPickerView: View {
                                         Text(Self.caffeineLabel(for: drink))
                                             .font(.caption.weight(.semibold))
                                             .monospacedDigit()
-                                            .foregroundStyle(drink.caffeineMg > 0 ? Color(red: 0.663, green: 0.455, blue: 0.310) : Color.secondary)
+                                            .foregroundStyle(drink.caffeineMg > 0 ? AppPalette.coffeeText : Color.secondary)
                                         Image(systemName: "chevron.right")
                                             .font(.caption)
                                             .foregroundStyle(.tertiary)

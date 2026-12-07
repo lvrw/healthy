@@ -20,7 +20,8 @@ struct HealthyApp: App {
             fatalError("无法初始化本地数据库：\(error)")
         }
         self.container = container
-        _appModel = State(initialValue: AppModel(context: container.mainContext))
+        let appModel = AppModel(context: container.mainContext)
+        _appModel = State(initialValue: appModel)
 
         #if DEBUG
         if CommandLine.arguments.contains("-seedDemoData") {
@@ -34,6 +35,11 @@ struct HealthyApp: App {
         // 激活与手表伴侣 App 的会话：激活成功后会立刻把当前喝水目标推过去，
         // 让手表不再用写死的 1500。
         WaterGoalWatchSync.shared.start()
+        // O7：手表打卡回传 → 触发一次常规同步，让手机端立刻读到 HealthKit 同步过来的手表样本。
+        // 数量不由回传通道搬运，重复 payload 在 WaterGoalWatchSync 内已按 syncID / 容差去重。
+        WaterGoalWatchSync.shared.onWatchCheckIn = {
+            Task { await appModel.sync() }
+        }
         appLog(.info, "App", "启动 bundle=\(Bundle.main.bundleIdentifier ?? "?") tz=\(Calendar.current.timeZone.identifier)")
         // 累计型指标按当前时刻的清醒 / 日光窗口评分：冷启动时先按此刻重算一次，
         // 避免沿用上次退出时缓存的分数。重算在后台执行，不阻塞启动与首屏渲染。
@@ -56,6 +62,8 @@ struct HealthyApp: App {
                     Task {
                         try? await ScoreStore.recomputeAll(in: container.mainContext)
                         await appModel.syncIfNeeded()
+                        // 同步节流可能跳过 sync()，回前台仍要用最新数据刷新通知内容。
+                        await appModel.refreshBriefingNotifications()
                     }
                 }
                 .onReceive(dayProgressTimer) { _ in

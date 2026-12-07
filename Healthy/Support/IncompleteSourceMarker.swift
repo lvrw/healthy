@@ -63,6 +63,17 @@ enum IncompleteSourceMarker {
         writeAll(all)
     }
 
+    /// 读取整张标记表并解码成按日期分组的数据源集合。
+    ///
+    /// 评分重算一次要遍历 60~120 天，旧实现每天都调 `markedSources(for:)`，
+    /// 每次都从 UserDefaults 读一份 JSON 再解码 —— 120 行就是 120 次重复解码。
+    /// 调用方应先用这个方法读一次，再按 dayKey 查字典。
+    static func all() -> [String: Set<MetricSource>] {
+        readAll().mapValues { values in
+            Set(values.compactMap(MetricSource.init(rawValue:)))
+        }
+    }
+
     /// 读取整张标记表；解析失败时退回空表，避免损坏的持久化数据影响评分。
     private static func readAll() -> [String: [Int]] {
         guard let data = UserDefaults.standard.data(forKey: key),

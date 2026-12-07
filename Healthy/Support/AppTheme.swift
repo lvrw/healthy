@@ -44,6 +44,40 @@ enum AppPalette {
     static let sky = Color(red: 0.341, green: 0.749, blue: 0.902)       // #57BFE6
     static let red = Color(red: 0.941, green: 0.404, blue: 0.494)       // #F0677E
 
+    /// 语义身份色（S1）：水 / 睡眠 / 咖啡因三个核心概念全库各只有一个值。
+    /// 打卡页、行动页概览卡、饮品选择器、容量弹窗一律引用这里，不再各写一份
+    /// Color(red:)——否则用户从行动页饮水卡点进打卡页，「同一个水」会换颜色。
+    /// 打卡页水蓝（最饱和的一版）作为「水」的基准值。
+    static let water = Color(red: 0.282, green: 0.663, blue: 0.973)     // #48A9F8
+    /// 水的按钮底：白字 16pt semibold 属大字（线 3:1），此值实测 4.1:1，深浅模式同值。
+    static let waterDeep = Color(red: 0.165, green: 0.500, blue: 0.820) // #2A80D1
+    /// 睡眠环 / 图形用紫（行动页睡眠卡原值，四套里取这一版作唯一值）。
+    static let sleep = Color(red: 0.482, green: 0.420, blue: 1.0)       // #7B6BFF
+    /// 咖啡棕（打卡页 / 饮品选择器原值，令 teaBrown 废弃）。
+    static let coffee = Color(red: 0.663, green: 0.455, blue: 0.310)    // #A9744F
+
+    /// 文字专用语义色（P1-10）：上面的原色在浅色白卡上只有 1.76–3.02:1，直接当文字前景不达标。
+    /// 这里按同一色相给出「浅色=加深版（白底实测 ≥4.6:1）/ 深色=原色或提亮版（暗底实测 ≥4.6:1）」，
+    /// 由 adaptive 自动跟随外观。图标 / 背景 / 进度条仍用上面的原色，视觉风格不变。
+    static let greenText = adaptive(light: (0.303, 0.503, 0.355), dark: (0.475, 0.788, 0.557))     // #4D805B / #79C98E
+    static let greenDeepText = adaptive(light: (0.236, 0.512, 0.351), dark: (0.306, 0.663, 0.455)) // #3C835A / #4EA974
+    static let lavText = adaptive(light: (0.427, 0.437, 0.691), dark: (0.553, 0.565, 0.894))       // #6D6FB0 / #8D90E4
+    static let purpleText = adaptive(light: (0.424, 0.353, 0.851), dark: (0.523, 0.464, 0.877))    // #6C5AD9 / #8576E0
+    static let orangeText = adaptive(light: (0.641, 0.402, 0.254), dark: (0.969, 0.608, 0.384))    // #A36741 / #F79B62
+    static let pinkText = adaptive(light: (0.724, 0.334, 0.413), dark: (0.933, 0.431, 0.533))      // #B95569 / #EE6E88
+    static let tealText = adaptive(light: (0.289, 0.496, 0.462), dark: (0.482, 0.827, 0.769))      // #4A7F76 / #7BD3C4
+    static let skyText = adaptive(light: (0.224, 0.491, 0.591), dark: (0.341, 0.749, 0.902))       // #397D97 / #57BFE6
+    static let redText = adaptive(light: (0.745, 0.320, 0.391), dark: (0.941, 0.404, 0.494))       // #BE5264 / #F0677E
+    static let yellowText = adaptive(light: (0.559, 0.447, 0.000), dark: (1.000, 0.800, 0.000))    // #8E7200 / #FFCC00
+    static let blueText = adaptive(light: (0.000, 0.442, 0.926), dark: (0.064, 0.511, 1.000))      // #0071EC / #1082FF
+    /// S1 身份色的文字变体：水 / 睡眠 / 咖啡因作为 11pt 小字前景时的达标档。
+    static let waterText = adaptive(light: (0.180, 0.478, 0.647), dark: (0.282, 0.663, 0.973))     // #2E7AA5 / #48A9F8
+    static let sleepText = adaptive(light: (0.345, 0.290, 0.784), dark: (0.549, 0.502, 1.000))     // #584AC8 / #8C80FF
+    static let coffeeText = adaptive(light: (0.545, 0.365, 0.240), dark: (0.722, 0.529, 0.396))    // #8B5D3D / #B88765
+    /// 情绪七级色带里的黄绿 / 薄荷两档文字变体（浅色白卡 ≥4.6:1，深色底 ≥6:1）。
+    static let limeText = adaptive(light: (0.396, 0.495, 0.132), dark: (0.600, 0.750, 0.200))      // #657E22 / #99BF33
+    static let mintText = adaptive(light: (0.000, 0.521, 0.420), dark: (0.000, 0.720, 0.580))      // #00856B / #00B894
+
     /// 页面模块底色（浅色模式），深色模式统一压暗。
     static let toneWhite = adaptive(
         light: (0.973, 0.980, 0.976),   // #F8FAF9
@@ -188,17 +222,43 @@ final class AppAppearanceWindowView: UIView {
     }
 }
 
-/// 原型字号层级：页面标题 27 / 卡片标题 17 / 大数值 32 / 指标值 25 / 正文 13.5 / 辅助 12.5 / 最小 11.5。
+/// 全 App 字号 token。P1-9：语义字体随系统 Dynamic Type 自动缩放，绝不能用写死 pt 的
+/// Font.system(size:) 承载正文 / 标签；原型定量档只保留给「必须固定尺寸」的展示数字。
 enum AppType {
-    static let pageTitle = Font.system(size: 27, weight: .bold, design: .default)
-    static let cardTitle = Font.system(size: 17, weight: .bold, design: .default)
-    static let bigValue = Font.system(size: 32, weight: .bold, design: .default)
-    static let metricValue = Font.system(size: 25, weight: .bold, design: .default)
-    static let body = Font.system(size: 13.5)
-    static let small = Font.system(size: 12.5)
-    static let tiny = Font.system(size: 11.5)
+    // MARK: 语义字体（自动响应辅助字号）
+    /// 页面标题：原型 27pt → .title(28)，随辅助字号放大。
+    static let pageTitle = Font.title
+    /// 卡片标题：原型 17pt → .headline(17)，随辅助字号放大。
+    static let cardTitle = Font.headline
+    /// 大数值：原型 32pt → .largeTitle(34)，随辅助字号放大。
+    static let bigValue = Font.largeTitle
+    /// 指标值：原型 25pt → .title2(22)，随辅助字号放大。
+    static let metricValue = Font.title2
+    /// 正文：原型 13.5pt → .subheadline(15)，随辅助字号放大。
+    static let body = Font.subheadline
+    /// 辅助文字：原型 12.5pt → .footnote(13)，随辅助字号放大。
+    static let small = Font.footnote
+    /// 最小文字：原型 11.5pt → .caption2(11)，随辅助字号放大。
+    static let tiny = Font.caption2
+
+    // MARK: 补齐缺口（P1-9，见 .design/TYPE_SCALE.md §1.C）
+    /// 12pt。日期副行、说明小字。
+    static let caption = Font.caption
+    /// 16pt。圆形按钮图标、行内标题。
+    static let callout = Font.callout
+    /// 20pt。时间大字、页内小节标题。
+    static let sectionTitle = Font.title3
+    /// 17pt regular。**注意：不是 `AppType.body`（那是 15pt 的 .subheadline）。**
+    static let paragraph = Font.body
+
+    /// 带 design 的语义档：`.system(style, design: .rounded).weight(weight)`。
+    /// 大数值场景请优先用它，而不是 `display(34)` —— 后者不随辅助字号缩放。
+    static func rounded(_ style: Font.TextStyle, weight: Font.Weight = .bold) -> Font {
+        .system(style, design: .rounded).weight(weight)
+    }
 
     /// 全 App 大数值统一字体：SF Rounded + Bold，层级差异只体现在字号上。
+    /// 调用方若承载正文语义，请用 @ScaledMetric 包装 size 后再传入，避免辅助字号失效。
     static func display(_ size: CGFloat) -> Font {
         .system(size: size, weight: .bold, design: .rounded)
     }
@@ -215,12 +275,24 @@ enum AppScreenTone {
 }
 
 enum AppTheme {
-    static let cornerRadius: CGFloat = 22
+    /// P2 圆角刻度：R8 / R12 / R20 三档按角色取用，禁止再出现 9/10/14/16/24 等孤立值。
+    /// R8：日历格、小数值框图标、气泡等小控件；R12：图标底、按钮、内联卡片。
+    static let radius8: CGFloat = 8
+    static let radius12: CGFloat = 12
+    /// R20：常规内容卡片。
+    static let radius20: CGFloat = 20
+    /// B5：卡片圆角从 22 收到 R20 刻度档（用户已批准，全 App 生效）；新代码请用 radius8/12/20。
+    static let cornerRadius: CGFloat = 20
+
     static let cardShadow = AppPalette.cardShadow
+    /// P2 阴影收敛：原 22pt/offset6 的长列表重绘成本高，减弱为极浅的 8pt/offset2。
+    static let cardShadowRadius: CGFloat = 8
+    static let cardShadowY: CGFloat = 2
+
     /// 原型卡片内边距 20px。
     static let cardPadding: CGFloat = 20
-    /// 原型卡片左右外边距 20px。
-    static let cardMargin: CGFloat = 20
+    /// B5：卡片左右外边距 20 → 16，与 Today 页 `.padding(.horizontal, 16)` 统一（用户已批准）。
+    static let cardMargin: CGFloat = 16
 }
 
 struct AppCardModifier: ViewModifier {
@@ -233,8 +305,13 @@ struct AppCardModifier: ViewModifier {
             // 浅色模式下 secondarySystemGroupedBackground 即纯白，深色模式保留系统自适应。
             .background(background)
             .clipShape(RoundedRectangle(cornerRadius: AppTheme.cornerRadius, style: .continuous))
-            // 原型卡片无描边，仅极浅阴影。
-            .shadow(color: AppTheme.cardShadow, radius: 22, x: 0, y: 6)
+            // 原型卡片无描边，仅极浅阴影（已减弱，避免长列表重绘光栅化高成本）。
+            .shadow(
+                color: AppTheme.cardShadow,
+                radius: AppTheme.cardShadowRadius,
+                x: 0,
+                y: AppTheme.cardShadowY
+            )
     }
 }
 
@@ -276,7 +353,7 @@ struct AppSectionHeader: View {
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: icon)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.footnote.weight(.semibold))
                 .foregroundStyle(tint)
                 .frame(width: 28, height: 28)
                 .background(tint.opacity(0.12), in: Circle())
@@ -305,12 +382,9 @@ struct ChartCallout: View {
         .padding(.vertical, 6)
         .background(
             Color(.secondarySystemGroupedBackground),
-            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            in: RoundedRectangle(cornerRadius: AppTheme.radius8, style: .continuous)
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-        )
+        // P2：浮层用阴影表达层级，与描边二选一，不再叠加 strokeBorder。
         .shadow(color: .black.opacity(0.12), radius: 6, x: 0, y: 3)
     }
 }

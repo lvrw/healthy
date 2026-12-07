@@ -28,12 +28,15 @@ struct HypnogramChart: View {
         }
     }
 
+    /// 睡眠分期唯一色源（S3）：全 App 分期图 / 图例 / 构成条都引用这里，不再各写一套。
+    /// 系统色换成 AppPalette 语义档——深色模式下系统色会整体提亮、与 AppPalette 不同步，
+    /// 语义档深浅两模式保持同一组值；色相逐一对应（indigo→sleep / blue→sky / purple→purple / orange→orange）。
     static func color(_ stage: SleepStageKind) -> Color {
         switch stage {
-        case .deep: return .indigo
-        case .core: return .blue
-        case .rem: return .purple
-        case .awake: return .orange
+        case .deep: return AppPalette.sleep
+        case .core: return AppPalette.sky
+        case .rem: return AppPalette.purple
+        case .awake: return AppPalette.orange
         case .inBed: return .gray
         }
     }

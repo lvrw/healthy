@@ -13,15 +13,22 @@ struct MoodRecordSheet: View {
 
     private let tagOptions = ["工作", "学习", "运动", "社交", "家庭", "放松", "压力"]
 
+    /// P1-9：emoji 与标签字号用 @ScaledMetric 跟随系统辅助字号，不再写死 pt。
+    @ScaledMetric(relativeTo: .largeTitle) private var currentEmojiSize: CGFloat = 34
+    @ScaledMetric(relativeTo: .title3) private var selectedMoodEmojiSize: CGFloat = 24
+    @ScaledMetric(relativeTo: .title3) private var moodEmojiSize: CGFloat = 20
+
     /// 与 Apple 健康「记录情绪」一致的七级色带：红 → 橙 → 黄 → 绿。
+    /// P1-10：`color` 只用于底部渐变背景（0.22 透明度）；文字前景走 `textColor` 加深变体，
+    /// 避免明亮原色直接当 label 前景（白底对比度不足 4.5:1）。emoji 作内容型取值保持不变。
     private let moodLevels: [MoodLevel] = [
-        MoodLevel(value: -1.0, emoji: "😖", label: "非常不愉快", color: .red),
-        MoodLevel(value: -0.66, emoji: "🙁", label: "不愉快", color: .orange),
-        MoodLevel(value: -0.33, emoji: "😕", label: "有点不愉快", color: .yellow),
-        MoodLevel(value: 0.0, emoji: "😐", label: "一般", color: .gray),
-        MoodLevel(value: 0.33, emoji: "🙂", label: "有点愉快", color: Color(red: 0.6, green: 0.75, blue: 0.2)),
-        MoodLevel(value: 0.66, emoji: "😊", label: "愉快", color: .green),
-        MoodLevel(value: 1.0, emoji: "😄", label: "非常愉快", color: .mint),
+        MoodLevel(value: -1.0, emoji: "😖", label: "非常不愉快", color: .red, textColor: AppPalette.redText),
+        MoodLevel(value: -0.66, emoji: "🙁", label: "不愉快", color: .orange, textColor: AppPalette.orangeText),
+        MoodLevel(value: -0.33, emoji: "😕", label: "有点不愉快", color: .yellow, textColor: AppPalette.yellowText),
+        MoodLevel(value: 0.0, emoji: "😐", label: "一般", color: .gray, textColor: .secondary),
+        MoodLevel(value: 0.33, emoji: "🙂", label: "有点愉快", color: Color(red: 0.6, green: 0.75, blue: 0.2), textColor: AppPalette.limeText),
+        MoodLevel(value: 0.66, emoji: "😊", label: "愉快", color: .green, textColor: AppPalette.greenText),
+        MoodLevel(value: 1.0, emoji: "😄", label: "非常愉快", color: .mint, textColor: AppPalette.mintText),
     ]
 
     private var key: String { DayKey.key(for: date) }
@@ -37,10 +44,10 @@ struct MoodRecordSheet: View {
                     VStack(spacing: 14) {
                         HStack(spacing: 10) {
                             Text(currentLevel.emoji)
-                                .font(.system(size: 34))
+                                .font(.system(size: currentEmojiSize))
                             Text(currentLevel.label)
                                 .font(.title3.weight(.semibold))
-                                .foregroundStyle(currentLevel.color)
+                                .foregroundStyle(currentLevel.textColor)
                                 .contentTransition(.opacity)
                         }
                         moodPicker
@@ -83,12 +90,12 @@ struct MoodRecordSheet: View {
                     }
                 } label: {
                     Text(level.emoji)
-                        .font(.system(size: isSelected ? 24 : 20))
+                        .font(.system(size: isSelected ? selectedMoodEmojiSize : moodEmojiSize))
                         .frame(maxWidth: .infinity)
                         .frame(height: 44)
                         .background(
                             isSelected ? Color(.systemBackground) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            in: RoundedRectangle(cornerRadius: AppTheme.radius8, style: .continuous)
                         )
                         .shadow(color: .black.opacity(isSelected ? 0.12 : 0), radius: 4, y: 1)
                 }
@@ -104,7 +111,7 @@ struct MoodRecordSheet: View {
                 startPoint: .leading,
                 endPoint: .trailing
             ),
-            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            in: RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous)
         )
     }
 
@@ -139,7 +146,12 @@ struct MoodRecordSheet: View {
             if !canWrite {
                 _ = try? await service.requestAuthorization()
             }
-            try? await service.saveStateOfMind(payload)
+            // 回写失败不影响本机记录（上面已落库），但必须留痕，否则用户以为已同步到健康 App。
+            do {
+                _ = try await service.saveStateOfMind(payload)
+            } catch {
+                AppLog.shared.warning("Mood", "情绪回写健康 App 失败：\(error.localizedDescription)")
+            }
         }
     }
 }
@@ -149,7 +161,10 @@ private struct MoodLevel: Identifiable {
     let value: Double
     let emoji: String
     let label: String
+    /// 仅用于选择条渐变背景。
     let color: Color
+    /// 文字前景专用：加深 / 提亮变体，保证浅色与深色主题都 ≥4.5:1。
+    let textColor: Color
 
     var id: Double { value }
 }

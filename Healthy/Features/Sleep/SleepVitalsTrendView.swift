@@ -67,7 +67,7 @@ struct SleepVitalsTrendView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            AppSectionHeader(title: "近 14 天睡眠体征", icon: "waveform.path", tint: .teal)
+            AppSectionHeader(title: "近 14 天睡眠体征", icon: "waveform.path", tint: AppPalette.teal)
             Picker("指标", selection: $metric.animation(reduceMotion ? nil : .snappy)) {
                 ForEach(Metric.allCases) { metric in
                     Text(metric.rawValue).tag(metric)
@@ -88,19 +88,19 @@ struct SleepVitalsTrendView: View {
                             x: .value("日期", point.date),
                             y: .value(metric.rawValue, point.value)
                         )
-                        .foregroundStyle(Color.teal.opacity(0.8))
+                        .foregroundStyle(AppPalette.teal.opacity(0.8))
                         .lineStyle(StrokeStyle(lineWidth: 2))
                         .interpolationMethod(.catmullRom)
                         PointMark(
                             x: .value("日期", point.date),
                             y: .value(metric.rawValue, point.value)
                         )
-                        .foregroundStyle(Color.teal)
+                        .foregroundStyle(AppPalette.teal)
                         .symbolSize(28)
                     }
                     if let selectedPoint {
                         RuleMark(x: .value("选中", selectedPoint.date))
-                            .foregroundStyle(Color.teal.opacity(0.3))
+                            .foregroundStyle(AppPalette.teal.opacity(0.3))
                             .lineStyle(StrokeStyle(lineWidth: 1))
                     }
                 }

@@ -24,12 +24,15 @@ final class ActionCheckIn {
     /// 旧记录为 nil，展示 / 编辑时按 `mealItemsForDisplay` 生成一个占位项，统一走食材清单口径。
     var mealItemsJSON: String?
     /// 识别时拍的食物照片（JPEG 压缩后存入）。旧记录的单张照片，详情页展示时作为兜底。
-    var photoData: Data?
+    /// 注意：这两个照片列必须保留 `@Attribute(.externalStorage)`，不能回退。
+    /// 2026-12-04 真机实测：加外置后旧行内 blob 没有清掉，`default.store` 从 19MB 涨到 31MB，
+    /// 读取收益为零；但真机库已经被这个模型版本迁移过，回退属性会让 SwiftData 判定模型版本倒退，
+    /// `ModelContainer(for:)` 抛错 → `fatalError`、App 点开即闪退（当日 14:25 崩溃复现）。
+    /// 打卡卡顿不靠这个属性，靠 `LocalIntakeQuery` 收窄查询解决。
+    @Attribute(.externalStorage) var photoData: Data?
     /// 识别时的多张食物照片（JPEG 压缩后逐张存入）。多图识别保存时写入；nil / 空数组表示无多图，
-    /// 展示时回退到旧的单张 `photoData`。
-    /// 注意：必须是可选类型。新增「非可选」属性会让 SwiftData 轻量迁移失败，导致旧库覆盖安装后
-    /// ModelContainer 初始化抛错、App 点开即闪退（2026-11-20 真机崩溃已复现）。可选列迁移时自动填 nil。
-    var photoDataList: [Data]?
+    /// 展示时回退到旧的单张 `photoData`。同上，外置属性不能回退；必须可选，否则轻量迁移失败。
+    @Attribute(.externalStorage) var photoDataList: [Data]?
 
     init(
         dayKey: String,
@@ -126,6 +129,65 @@ final class ActionCheckIn {
     /// 删除咖啡因记录时可据此一并删除关联喝水记录，无需新增模型字段。
     static func linkedWaterSyncID(for caffeineSyncID: String) -> String {
         "linked.\(caffeineSyncID)"
+    }
+}
+
+/// 打卡表查询入口：显式排除食物照片列。
+///
+/// 背景（2026-12-04 真机日志）：打卡表 114 行里有 46 条 meal 记录带照片，
+/// `photoData` + `photoDataList` 合计约 14.7MB。任何 `FetchDescriptor<ActionCheckIn>()`
+/// 全表查询都会把这些 blob 一并读进内存——打卡页打开、每次 +100ml 落库、每次同步对账都会重复一次，
+/// 是「记录饮水 / 咖啡因」卡顿的主因。
+/// 这里用 `propertiesToFetch` 只取业务需要的列，照片列保持不读（真要展示照片的页面另行显式 fetch）。
+@MainActor
+enum LocalIntakeQuery {
+    /// 打卡页 / 对账 / 合并真正读取的列，不含两张照片列。
+    static let lightProperties: [PartialKeyPath<ActionCheckIn>] = [
+        \ActionCheckIn.dayKey,
+        \ActionCheckIn.kindRaw,
+        \ActionCheckIn.amount,
+        \ActionCheckIn.note,
+        \ActionCheckIn.createdAt,
+        \ActionCheckIn.syncID,
+        \ActionCheckIn.nutritionJSON,
+        \ActionCheckIn.recognitionSource,
+        \ActionCheckIn.mealSlotRaw,
+        \ActionCheckIn.mealScore,
+        \ActionCheckIn.mealItemsJSON,
+    ]
+
+    /// 构造不带照片列的查询；predicate / 排序由调用方决定。
+    static func descriptor(
+        predicate: Predicate<ActionCheckIn>? = nil,
+        sortBy: [SortDescriptor<ActionCheckIn>] = []
+    ) -> FetchDescriptor<ActionCheckIn> {
+        var descriptor = FetchDescriptor<ActionCheckIn>(predicate: predicate, sortBy: sortBy)
+        descriptor.propertiesToFetch = lightProperties
+        return descriptor
+    }
+
+    /// 某天某类型的本 App 打卡（水 / 咖啡因）：这两类记录本来就没有照片，
+    /// 加谓词后既不会扫到 meal 行，也不会触发大 blob 读取。
+    static func entries(
+        dayKey: String,
+        kindRaw: String,
+        in context: ModelContext
+    ) -> [IntakeEntry] {
+        let descriptor = descriptor(
+            predicate: #Predicate { $0.dayKey == dayKey && $0.kindRaw == kindRaw },
+            sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+        )
+        let rows = (try? context.fetch(descriptor)) ?? []
+        return rows.compactMap { check -> IntakeEntry? in
+            guard let syncID = check.syncID, !syncID.isEmpty else { return nil }
+            return IntakeEntry(
+                id: "local-\(syncID)",
+                date: check.createdAt,
+                amount: check.amount,
+                origin: .local,
+                syncID: syncID
+            )
+        }
     }
 }
 

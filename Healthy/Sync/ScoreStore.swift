@@ -70,12 +70,14 @@ enum ScoreStore {
         )
         guard !rows.isEmpty else { return }
 
+        // 手动标记表读一次就够了：旧实现放在 rows.map 里，每天解码一遍 UserDefaults JSON。
+        let manualMarkers = IncompleteSourceMarker.all()
         let inputs = rows.map {
             DayInput(
                 dayKey: $0.dayKey,
                 date: $0.date,
                 snapshot: $0.snapshot,
-                manualIncomplete: IncompleteSourceMarker.markedSources(for: $0.dayKey)
+                manualIncomplete: manualMarkers[$0.dayKey] ?? []
             )
         }
         let computed = await Task.detached(priority: .utility) {
@@ -83,7 +85,10 @@ enum ScoreStore {
         }.value
 
         let existing = try context.fetch(FetchDescriptor<DailyScore>())
-        var scoresByKey = Dictionary(uniqueKeysWithValues: existing.map { ($0.dayKey, $0) })
+        // 重复 dayKey 不能 trap：并发重算可能落两行同一天，保留 computedAt 较新的评分。
+        var scoresByKey = Dictionary(existing.map { ($0.dayKey, $0) }) { current, incoming in
+            incoming.computedAt >= current.computedAt ? incoming : current
+        }
 
         for item in computed {
             let score: DailyScore

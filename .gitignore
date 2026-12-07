@@ -1,8 +1,10 @@
 .DS_Store
 DerivedData/
+.derivedData/
 .build/
 build/
 build-*/
+.diag/
 *.log
 __pycache__/
 .codegraph/

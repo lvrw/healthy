@@ -84,6 +84,10 @@ final class PerformanceTrace: @unchecked Sendable {
     private let fileURL: URL
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    /// 落盘队列：埋点多数发生在页面 onAppear / 打卡落库的主线程上，
+    /// 旧实现每次 record 都同步 open → seek → write → close 一次文件（且在 NSLock 内），
+    /// 高频埋点时会直接顶住主线程。现在主线程只做内存追加，写盘全部挪到这里串行执行。
+    private let ioQueue = DispatchQueue(label: "cn.rw.healthy.performance-trace.io", qos: .utility)
 
     /// 待结束的页面切换计时：由 TabView 选择时 begin，目标页面 onAppear 时结束。
     private var pendingPageSwitch: (token: Token, target: String)?
@@ -152,12 +156,13 @@ final class PerformanceTrace: @unchecked Sendable {
             detail: detail
         )
         lock.lock()
-        defer { lock.unlock() }
         spans.append(span)
         if spans.count > maxSpans {
             spans.removeFirst(spans.count - maxSpans)
         }
-        appendToDisk(span)
+        lock.unlock()
+        // 写盘异步化：调用方（页面 / 打卡 / 同步）立即返回，不再等文件 IO。
+        scheduleDiskAppend(span)
     }
 
     // MARK: - 闭包计时
@@ -295,11 +300,14 @@ final class PerformanceTrace: @unchecked Sendable {
 
     func clear() {
         lock.lock()
-        defer { lock.unlock() }
         spans.removeAll()
         pendingPageSwitch = nil
-        try? FileManager.default.removeItem(at: fileURL)
-        FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+        lock.unlock()
+        // 等在途的写盘任务落地再删文件，避免清空后被排队的那一行又写回来。
+        ioQueue.sync {
+            try? FileManager.default.removeItem(at: fileURL)
+            FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+        }
     }
 
     var logFilePath: String { fileURL.path }
@@ -318,25 +326,35 @@ final class PerformanceTrace: @unchecked Sendable {
         if text.utf8.count > maxFileBytes { rewriteDiskFromMemory() }
     }
 
-    private func appendToDisk(_ span: PerfSpan) {
-        guard var data = try? encoder.encode(span) else { return }
-        data.append(0x0A)
-        if let handle = try? FileHandle(forWritingTo: fileURL) {
-            defer { try? handle.close() }
-            handle.seekToEndOfFile()
-            try? handle.write(contentsOf: data)
-        } else {
-            try? data.write(to: fileURL)
-        }
-        if let size = try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber,
-           size.intValue > maxFileBytes {
-            rewriteDiskFromMemory()
+    /// 把一次埋点排队写到磁盘；真正的文件句柄操作在 ioQueue 上串行完成。
+    /// 闭包里新建 encoder，避免把非 Sendable 的 JSONEncoder 跨线程共享。
+    private func scheduleDiskAppend(_ span: PerfSpan) {
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            guard var data = try? encoder.encode(span) else { return }
+            data.append(0x0A)
+            if let handle = try? FileHandle(forWritingTo: self.fileURL) {
+                defer { try? handle.close() }
+                handle.seekToEndOfFile()
+                try? handle.write(contentsOf: data)
+            } else {
+                try? data.write(to: self.fileURL)
+            }
+            if let size = try? FileManager.default.attributesOfItem(atPath: self.fileURL.path)[.size] as? NSNumber,
+               size.intValue > self.maxFileBytes {
+                self.rewriteDiskFromMemory()
+            }
         }
     }
 
     private func rewriteDiskFromMemory() {
+        let snapshot = snapshot()
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
         var data = Data()
-        for span in spans {
+        for span in snapshot {
             guard var line = try? encoder.encode(span) else { continue }
             line.append(0x0A)
             data.append(line)

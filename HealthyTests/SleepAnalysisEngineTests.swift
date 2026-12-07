@@ -47,20 +47,22 @@ struct SleepAnalysisEngineTests {
         #expect(SleepAnalysisEngine.heartRateLevel(45) == .excellent)
     }
 
-    @Test func daytimeHREstimateFromDailyAverage() {
-        // (78×24 − 60×8) / (24−8) = 87
-        let daytime = SleepAnalysisEngine.daytimeHR(avgHR: 78, sleepHR: 60, sleepHours: 8)
-        #expect(daytime == 87)
-        #expect(SleepAnalysisEngine.daytimeHR(avgHR: nil, sleepHR: 60, sleepHours: 8) == nil)
-        #expect(SleepAnalysisEngine.daytimeHR(avgHR: 78, sleepHR: nil, sleepHours: 8) == nil)
-        #expect(SleepAnalysisEngine.daytimeHR(avgHR: 78, sleepHR: 60, sleepHours: 24) == nil)
+    @Test func baselineRestingHRTakesLastThreeValidDays() {
+        // 最近 3 天有效读数取均值，第 4 天及更早的旧数据不参与。
+        #expect(SleepAnalysisEngine.baselineRestingHR([70, 72, 74, 90, 100]) == 72)
+        // 中间缺一天：用剩余 2 天均值。
+        #expect(SleepAnalysisEngine.baselineRestingHR([70, nil, 74]) == 72)
+        // 3 天内一条有效数据都没有：返回 nil，不往前回溯。
+        #expect(SleepAnalysisEngine.baselineRestingHR([nil, nil, nil, 70]) == nil)
+        // 超出合理范围的读数被钳制到 30–120（与基线统计口径一致）：10→30，(30+70)/2=50。
+        #expect(SleepAnalysisEngine.baselineRestingHR([10, 70]) == 50)
     }
 
     @Test func dipPercentFormula() {
-        // (75 − 60) / 75 × 100 = 20
-        #expect(SleepAnalysisEngine.dipPercent(daytimeHR: 75, sleepHR: 60) == 20)
-        #expect(SleepAnalysisEngine.dipPercent(daytimeHR: nil, sleepHR: 60) == nil)
-        #expect(SleepAnalysisEngine.dipPercent(daytimeHR: 0, sleepHR: 60) == nil)
+        // (75 − 60) / 75 × 100 = 20，基线为近 3 天平均静息心率。
+        #expect(SleepAnalysisEngine.dipPercent(baselineHR: 75, sleepHR: 60) == 20)
+        #expect(SleepAnalysisEngine.dipPercent(baselineHR: nil, sleepHR: 60) == nil)
+        #expect(SleepAnalysisEngine.dipPercent(baselineHR: 0, sleepHR: 60) == nil)
     }
 
     @Test func dipLevels() {
@@ -74,25 +76,25 @@ struct SleepAnalysisEngineTests {
         let today = DayKey.key(for: .now)
         let yesterday = DayKey.key(for: Calendar.current.date(byAdding: .day, value: -1, to: .now)!)
         let now = Date()
-        // 当天、睡眠尚未结束（now < 睡眠结束时间）：avgHR 被睡眠段主导，应判为无数据，绝不出现「偏低」。
+        // 当天、睡眠尚未结束（now < 睡眠结束时间）：睡眠心率只覆盖前半段，会高估 dip，判为无数据。
         #expect(
             SleepAnalysisEngine.dipPercentForDay(
-                avgHR: 66, sleepHR: 66, sleepHours: 6.7, dayKey: today,
+                baselineHR: 66, sleepHR: 66, dayKey: today,
                 sleepEnd: now.addingTimeInterval(3600)
             ) == nil
         )
-        // 当天、已醒来（睡眠结束时间早于现在）：正常反推（daytimeHR=(72×24−60×7)/17≈76.9，dip≈22.0）。
+        // 当天、已醒来（睡眠结束时间早于现在）：正常计算（(72−60)/72≈16.7）。
         #expect(
             SleepAnalysisEngine.dipPercentForDay(
-                avgHR: 72, sleepHR: 60, sleepHours: 7, dayKey: today,
+                baselineHR: 72, sleepHR: 60, dayKey: today,
                 sleepEnd: now.addingTimeInterval(-3600)
-            ).map { $0.rounded() } == 22
+            ).map { $0.rounded() } == 17
         )
-        // 历史已完成的一天：正常反推（daytimeHR=(72×24−60×7)/17≈76.9，dip≈22.0）。
+        // 历史已完成的一天：正常计算。
         #expect(
             SleepAnalysisEngine.dipPercentForDay(
-                avgHR: 72, sleepHR: 60, sleepHours: 7, dayKey: yesterday
-            ).map { $0.rounded() } == 22
+                baselineHR: 72, sleepHR: 60, dayKey: yesterday
+            ).map { $0.rounded() } == 17
         )
     }
 

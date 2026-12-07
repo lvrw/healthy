@@ -44,7 +44,7 @@ struct DietWeightRelationContent: View {
     private var header: some View {
         HStack(spacing: 5) {
             Image(systemName: "chart.line.uptrend.xyaxis")
-                .font(.system(size: 10, weight: .semibold))
+                .font(AppType.tiny.weight(.semibold))
                 .foregroundStyle(AppPalette.greenDeep)
             Text("摄入与体重")
                 .font(.caption.weight(.semibold))
@@ -85,7 +85,7 @@ struct DietWeightRelationContent: View {
                 .foregroundStyle(.secondary)
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(value)
-                    .font(.system(size: 16, weight: .semibold, design: .rounded))
+                    .font(AppType.rounded(.callout, weight: .semibold))
                     .monospacedDigit()
                     .foregroundStyle(tint)
                 Text(unit)

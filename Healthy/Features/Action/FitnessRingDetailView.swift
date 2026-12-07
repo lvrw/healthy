@@ -9,6 +9,8 @@ struct FitnessRingDetailView: View {
     let date: Date
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// P1-9：环内主数值 32pt 落在 title(28) 与 largeTitle(34) 之间，等比保留。
+    @ScaledMetric(relativeTo: .title) private var ringValueSize: CGFloat = 32
 
     private static let activeColor = Color(red: 1.0, green: 0.231, blue: 0.361)
     private static let exerciseColor = Color(red: 0.549, green: 0.878, blue: 0.310)
@@ -161,8 +163,10 @@ struct FitnessRingDetailView: View {
             }
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(ring.valueText)
-                    .font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit())
+                    .font(.system(size: ringValueSize, weight: .bold, design: .rounded).monospacedDigit())
                     .foregroundStyle(ring.tint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 Text("/ \(ring.goalText) \(ring.unit)")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)

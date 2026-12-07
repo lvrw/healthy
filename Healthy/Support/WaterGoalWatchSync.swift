@@ -25,6 +25,10 @@ final class WaterGoalWatchSync: NSObject, WCSessionDelegate, @unchecked Sendable
         session.activate()
     }
 
+    /// O7：手表打卡回传的去重回调。收到「新」payload（解析成功且未重复）时在主线程触发一次，
+    /// 由 App 层接入现有同步链路（AppModel.sync()）。数量本身不由回传通道搬运。
+    var onWatchCheckIn: (() -> Void)?
+
     /// 目标变化后调用：立即把新值推给手表。
     func push(_ ml: Double) {
         guard WCSession.isSupported() else { return }
@@ -58,5 +62,32 @@ final class WaterGoalWatchSync: NSObject, WCSessionDelegate, @unchecked Sendable
     /// 换配对的手表后系统会让会话失效，必须重新激活，否则新表永远收不到配置。
     func sessionDidDeactivate(_ session: WCSession) {
         session.activate()
+    }
+
+    // MARK: - O7 手表打卡回传接收
+
+    /// 可达时的即时通道（手表 sendMessage）。
+    func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
+        handleWatchCheckIn(message)
+    }
+
+    /// 排队通道（手表 transferUserInfo）；重装 / 重新配对后系统可能重投，靠 payload 去重兜底。
+    func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
+        handleWatchCheckIn(userInfo)
+    }
+
+    /// 解析 → 幂等去重 → 通知 App 层刷新。解析失败或重复 payload 直接忽略，不触发同步。
+    private func handleWatchCheckIn(_ message: [String: Any]) {
+        guard let payload = WatchCheckInRelay.parse(message) else { return }
+        let received = WatchCheckInRelay.Store.load()
+        guard !WatchCheckInRelay.isDuplicate(payload, in: received) else { return }
+        WatchCheckInRelay.Store.record(payload)
+        appLog(
+            .info, "Sync",
+            "收到手表打卡回传 kind=\(payload.kind) amount=\(Int(payload.amountMl)) 触发同步刷新"
+        )
+        Task { @MainActor [weak self] in
+            self?.onWatchCheckIn?()
+        }
     }
 }

@@ -151,5 +151,3 @@ enum NutritionEngine {
         return min(ScoreSupport.clampScore(score), cap)
     }
 }
-
-// configured by qoder

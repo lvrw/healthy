@@ -174,6 +174,9 @@ enum BodyAgeScale {
     static let speedWindowDays = 84
     /// 拟合前对每日身体年龄做 7 天滑动平均，进一步抑制单日测量噪声。
     static let smoothingWindowDays = 7
+    /// 走势卡展示窗口：回算最近 60 天的逐日身体年龄（文档建议 60–90 天取下限控制成本；
+    /// 实际复用速度拟合已回算好的 84 天样本，增量成本只有一次滑动平均与截断）。
+    static let trendDisplayDays = 60
     static let minimumSpanDays = 14
     static let minimumSamples = 7
     /// 回算历史身体年龄时必须凑满 7 天窗口，避免边界处「只有 3 天运动量」
@@ -423,14 +426,36 @@ enum BodyAgeEngine {
         now: Date = .now,
         calendar: Calendar = .current
     ) -> BodyAgeInput {
-        let window = windowSnapshots(asOf: asOf, snapshots: snapshots, calendar: calendar)
+        // 单次调用：按需构建稀疏趋势模型，走与逐日回算共用的实现，结果与旧版逐位一致。
+        let trends = buildTrends(snapshots: snapshots, now: now, calendar: calendar)
+        return inputImpl(
+            asOf: asOf, snapshots: snapshots, chronologicalAge: chronologicalAge, isMale: isMale,
+            now: now, calendar: calendar, trends: trends, precomputedWindow: nil
+        )
+    }
+
+    /// 构造输入的唯一实现。`trends` / `precomputedWindow` 由 `samples()` 预建后复用，
+    /// 避免 84 天循环里对全量 snapshots 做重复的 O(N) 过滤与稀疏趋势扫描。
+    private static func inputImpl(
+        asOf: Date,
+        snapshots: [DailySnapshot],
+        chronologicalAge: Double?,
+        isMale: Bool?,
+        now: Date,
+        calendar: Calendar,
+        trends: SparseTrends,
+        precomputedWindow: [DailySnapshot]?
+    ) -> BodyAgeInput {
+        let window = precomputedWindow ?? windowSnapshots(asOf: asOf, snapshots: snapshots, calendar: calendar)
         // 只有「今天」需要折算：睡眠期间无法喝水 / 运动，尚未过完的累计量
         // 不能当成全天结果拉低 7 日窗口；历史日期一律是完整日。
         let dayStart = calendar.startOfDay(for: asOf)
-        let history = snapshots.filter { $0.date < dayStart }
         let todaySnapshot = window.first { calendar.isDate($0.date, inSameDayAs: asOf) }
         let dayContext: DayProgressContext = {
             guard let todaySnapshot, calendar.isDate(asOf, inSameDayAs: now) else { return .complete }
+            // history 仅在「当日快照 + asOf 就是 now」这一分支被消费；延迟到这里计算，
+            // 逐日回算的历史日期不再每天做一次全量过滤。
+            let history = snapshots.filter { $0.date < dayStart }
             return DayProgress.context(
                 for: asOf, today: todaySnapshot, history: history, now: now, calendar: calendar
             )
@@ -471,12 +496,12 @@ enum BodyAgeEngine {
         // 沿「历史平均值 → 最近记录」的趋势线插补（见 recordedValue）。缺失不当 0 岁。
         let vo2 = recordedValue(
             latestFirst.lazy.compactMap { MetricSanitizer.value($0.vo2Max, in: MetricRange.vo2Max) }.first,
-            in: snapshots, asOf: asOf, now: now, calendar: calendar
-        ) { MetricSanitizer.value($0.vo2Max, in: MetricRange.vo2Max) }
+            trend: trends.vo2, asOf: asOf, calendar: calendar
+        )
         let bodyFat = recordedValue(
             latestFirst.lazy.compactMap { MetricSanitizer.value($0.bodyFatPct, in: MetricRange.bodyFatPct) }.first,
-            in: snapshots, asOf: asOf, now: now, calendar: calendar
-        ) { MetricSanitizer.value($0.bodyFatPct, in: MetricRange.bodyFatPct) }
+            trend: trends.bodyFat, asOf: asOf, calendar: calendar
+        )
         let midpoints = latestFirst.compactMap {
             MetricSanitizer.value($0.sleepMidpointMinutes, in: MetricRange.sleepMidpointMinutes)
         }
@@ -487,16 +512,16 @@ enum BodyAgeEngine {
         var nutrition = NutritionValues.average(latestFirst.map { NutritionValues.from($0) })
         // 饮水缺失只代表没打卡，不代表喝了 0 毫升：沿有记录的趋势线插补。
         nutrition.waterTotalMl = recordedValue(
-            nutrition.waterTotalMl, in: snapshots, asOf: asOf, now: now, calendar: calendar
-        ) { NutritionValues.from($0).waterTotalMl }
+            nutrition.waterTotalMl, trend: trends.water, asOf: asOf, calendar: calendar
+        )
         // 规律饮食同样取近 7 日有记录日的均值；7 日全无记录时沿趋势线插补。
         let regularityScores = latestFirst.compactMap(\.mealRegularityScore)
         let windowRegularity = regularityScores.isEmpty
             ? nil
             : regularityScores.reduce(0, +) / Double(regularityScores.count)
         let mealRegularityScore = recordedValue(
-            windowRegularity, in: snapshots, asOf: asOf, now: now, calendar: calendar
-        ) { $0.mealRegularityScore }
+            windowRegularity, trend: trends.mealRegularity, asOf: asOf, calendar: calendar
+        )
 
         return BodyAgeInput(
             chronologicalAge: ageAt,
@@ -516,20 +541,20 @@ enum BodyAgeEngine {
             hrvSDNN: mean(latestFirst.map(\.hrvSDNN), in: MetricRange.hrv),
             bmi: recordedValue(
                 latestFirst.lazy.compactMap { MetricSanitizer.value($0.bmi, in: MetricRange.bmi) }.first,
-                in: snapshots, asOf: asOf, now: now, calendar: calendar
-            ) { MetricSanitizer.value($0.bmi, in: MetricRange.bmi) },
+                trend: trends.bmi, asOf: asOf, calendar: calendar
+            ),
             systolicBP: recordedValue(
                 latestFirst.lazy.compactMap { MetricSanitizer.value($0.systolicBP, in: MetricRange.systolicBP) }.first,
-                in: snapshots, asOf: asOf, now: now, calendar: calendar
-            ) { MetricSanitizer.value($0.systolicBP, in: MetricRange.systolicBP) },
+                trend: trends.systolic, asOf: asOf, calendar: calendar
+            ),
             diastolicBP: recordedValue(
                 latestFirst.lazy.compactMap { MetricSanitizer.value($0.diastolicBP, in: MetricRange.diastolicBP) }.first,
-                in: snapshots, asOf: asOf, now: now, calendar: calendar
-            ) { MetricSanitizer.value($0.diastolicBP, in: MetricRange.diastolicBP) },
+                trend: trends.diastolic, asOf: asOf, calendar: calendar
+            ),
             bloodGlucoseMgDl: recordedValue(
                 latestFirst.lazy.compactMap { MetricSanitizer.value($0.bloodGlucoseMgDl, in: MetricRange.bloodGlucose) }.first,
-                in: snapshots, asOf: asOf, now: now, calendar: calendar
-            ) { MetricSanitizer.value($0.bloodGlucoseMgDl, in: MetricRange.bloodGlucose) },
+                trend: trends.bloodGlucose, asOf: asOf, calendar: calendar
+            ),
             daylightMinutes: mean(latestFirst.map(\.daylightMinutes), in: MetricRange.daylightMinutes),
             mindfulMinutes: mean(latestFirst.map(\.mindfulMinutes), in: MetricRange.mindfulMinutes)
         )
@@ -578,18 +603,25 @@ enum BodyAgeEngine {
     ) -> [BodyAgeSample] {
         guard chronologicalAge != nil else { return [] }
         let today = calendar.startOfDay(for: now)
+        // 性能修复（原为 O(84 × N × 维度)）：按自然日预排序索引只建一次，8 个稀疏维度的
+        // 趋势线也只扫描全量 snapshots 一次；84 天循环里窗口查表为 O(log N)，插值为 O(1)。
+        // 索引返回的窗口与原 windowSnapshots 逐元素同序，趋势线算式逐位照搬，输出不变。
+        let index = SnapshotDayIndex(snapshots: snapshots, calendar: calendar)
+        let trends = buildTrends(snapshots: snapshots, now: now, calendar: calendar)
         var result: [BodyAgeSample] = []
         for offset in 0..<max(0, days) {
             guard let date = calendar.date(byAdding: .day, value: -offset, to: today) else { continue }
-            guard windowSnapshots(asOf: date, snapshots: snapshots, calendar: calendar).count
-                    >= BodyAgeScale.minimumWindowDays else { continue }
-            let dayInput = input(
+            let window = index.window(asOf: date, calendar: calendar)
+            guard window.count >= BodyAgeScale.minimumWindowDays else { continue }
+            let dayInput = inputImpl(
                 asOf: date,
                 snapshots: snapshots,
                 chronologicalAge: chronologicalAge,
                 isMale: isMale,
                 now: now,
-                calendar: calendar
+                calendar: calendar,
+                trends: trends,
+                precomputedWindow: window
             )
             guard let age = dayInput.chronologicalAge, age > 0,
                   let bodyAge = bodyAgeOnly(dayInput) else { continue }
@@ -923,14 +955,16 @@ enum BodyAgeEngine {
             ))
         }
         if let mindful = MetricSanitizer.value(input.mindfulMinutes, in: MetricRange.mindfulMinutes) {
-            let years = clamp((10 - mindful) * 0.03, -0.4, 0.4)
+            // 正念只作正面参考：达标（≥10 分钟/天）才按比例减龄、封顶 −0.4 岁；
+            // 没练或不足目标不增龄，不把「没做正念」当成负面因素。
+            let years = clamp((10 - mindful) * 0.03, -0.4, 0)
             adjustments.append(.init(
                 factor: .mindfulness,
                 years: years,
                 measured: String(format: "%.0f 分钟/天（近 7 日均值）", mindful),
-                reference: "≥ 10 分钟/天",
-                formula: String(format: "(10 − %.0f) × 0.03 = %+.1f 岁；封顶 ±0.4 岁", mindful, years),
-                note: "正念分钟来自健康 App；今日尚未过完的部分按清醒窗口进度折算，睡眠时段不计入。"
+                reference: "≥ 10 分钟/天（只减龄、不增龄）",
+                formula: String(format: "min(0, (10 − %.0f) × 0.03) = %+.1f 岁；最多 −0.4 岁", mindful, years),
+                note: "正念分钟来自健康 App；今日尚未过完的部分按清醒窗口进度折算，睡眠时段不计入。有正念练习时适度减龄，不做不扣分。"
             ))
         }
 
@@ -984,7 +1018,45 @@ enum BodyAgeEngine {
     /// 衰老速度里表现为变年轻，读数恢复反而把体龄推高，把速度曲线拟成锯齿。
     static let sparseReadingLookbackDays = 118
 
-    /// 稀疏读数取值（趋势插补）。
+    /// 一条稀疏维度的趋势线：把原 `recordedValue` 中「与 asOf 无关」的部分（全量扫描、
+    /// 找最近记录、更早记录的均值与日期重心）预计算一次，84 天逐日回算时只做一次 O(1) 插值。
+    /// 算式与原实现逐位相同，因此输出不变。
+    private struct SparseTrend: Sendable {
+        /// 最近一次有效读数的自然日。
+        let latestDay: Date
+        /// 最近一次有效读数的值。
+        let latestValue: Double
+        /// 更早读数的均值；nil 表示没有更早读数，直接取最近值。
+        let earlierMean: Double?
+        /// 更早读数的日期重心（起点），由时间戳均值还原。
+        let anchor: Date
+
+        /// 沿趋势线在 asOf 当天取值，等价于原 recordedValue 的后半段。
+        func value(asOf: Date, calendar: Calendar) -> Double? {
+            guard let earlierMean else { return latestValue }
+            let target = calendar.startOfDay(for: asOf)
+            if target <= anchor { return earlierMean }
+            if target >= latestDay { return latestValue }
+            let span = latestDay.timeIntervalSince(anchor)
+            guard span > 0 else { return latestValue }
+            let ratio = target.timeIntervalSince(anchor) / span
+            return earlierMean + (latestValue - earlierMean) * ratio
+        }
+    }
+
+    /// 8 个稀疏维度各自一条趋势线，由 `buildTrends` 一次扫描快照后共享给每一天。
+    private struct SparseTrends: Sendable {
+        let vo2: SparseTrend?
+        let bodyFat: SparseTrend?
+        let water: SparseTrend?
+        let mealRegularity: SparseTrend?
+        let bmi: SparseTrend?
+        let systolic: SparseTrend?
+        let diastolic: SparseTrend?
+        let bloodGlucose: SparseTrend?
+    }
+
+    /// 构建一条稀疏维度的趋势线（原 recordedValue 的前半段，逐位照搬）。
     ///
     /// 7 日窗口内有读数就直接用窗口内最近一次；窗口内没有时，不给常数均值，
     /// 而是沿「历史平均值 → 最近一次记录」这条趋势线取值：
@@ -999,16 +1071,13 @@ enum BodyAgeEngine {
     /// 时间轴按 `now` 锚定，不按 `asOf`：回算 84 天历史时各日期必须落在同一条趋势线上，
     /// 否则每天都因「当时能看到几条记录」不同而跳变，把速度曲线拟成锯齿。
     /// 回看范围内一条记录都没有时返回 nil，该维度整体不参与评分。
-    private static func recordedValue(
-        _ windowValue: Double?,
+    private static func buildTrend(
         in snapshots: [DailySnapshot],
-        asOf: Date,
         now: Date,
         calendar: Calendar,
         lookbackDays: Int = sparseReadingLookbackDays,
         extract: (DailySnapshot) -> Double?
-    ) -> Double? {
-        if let windowValue { return windowValue }
+    ) -> SparseTrend? {
         let today = calendar.startOfDay(for: now)
         guard let cutoff = calendar.date(byAdding: .day, value: -lookbackDays, to: today) else {
             return nil
@@ -1023,19 +1092,91 @@ enum BodyAgeEngine {
         }
         guard let latest = readings.max(by: { $0.day < $1.day }) else { return nil }
         let earlier = readings.filter { $0.day < latest.day }
-        guard !earlier.isEmpty else { return latest.value }
-
+        guard !earlier.isEmpty else {
+            return SparseTrend(
+                latestDay: latest.day, latestValue: latest.value, earlierMean: nil, anchor: latest.day
+            )
+        }
         let earlierMean = earlier.reduce(0) { $0 + $1.value } / Double(earlier.count)
         // 起点日期取更早记录的「日期重心」，避免多条记录挤在一天时把斜率算歪。
         let anchor = earlier.reduce(0.0) { $0 + $1.day.timeIntervalSince1970 } / Double(earlier.count)
-        let start = Date(timeIntervalSince1970: anchor)
-        let target = calendar.startOfDay(for: asOf)
-        if target <= start { return earlierMean }
-        if target >= latest.day { return latest.value }
-        let span = latest.day.timeIntervalSince(start)
-        guard span > 0 else { return latest.value }
-        let ratio = target.timeIntervalSince(start) / span
-        return earlierMean + (latest.value - earlierMean) * ratio
+        return SparseTrend(
+            latestDay: latest.day,
+            latestValue: latest.value,
+            earlierMean: earlierMean,
+            anchor: Date(timeIntervalSince1970: anchor)
+        )
+    }
+
+    /// 一次扫描构造全部 8 条趋势线；extract 与原 recordedValue 的 8 处调用完全一致。
+    private static func buildTrends(
+        snapshots: [DailySnapshot],
+        now: Date,
+        calendar: Calendar
+    ) -> SparseTrends {
+        func trend(_ extract: (DailySnapshot) -> Double?) -> SparseTrend? {
+            buildTrend(in: snapshots, now: now, calendar: calendar, extract: extract)
+        }
+        return SparseTrends(
+            vo2: trend { MetricSanitizer.value($0.vo2Max, in: MetricRange.vo2Max) },
+            bodyFat: trend { MetricSanitizer.value($0.bodyFatPct, in: MetricRange.bodyFatPct) },
+            water: trend { NutritionValues.from($0).waterTotalMl },
+            mealRegularity: trend { $0.mealRegularityScore },
+            bmi: trend { MetricSanitizer.value($0.bmi, in: MetricRange.bmi) },
+            systolic: trend { MetricSanitizer.value($0.systolicBP, in: MetricRange.systolicBP) },
+            diastolic: trend { MetricSanitizer.value($0.diastolicBP, in: MetricRange.diastolicBP) },
+            bloodGlucose: trend { MetricSanitizer.value($0.bloodGlucoseMgDl, in: MetricRange.bloodGlucose) }
+        )
+    }
+
+    /// 稀疏读数取值：窗口内有值优先，否则用预计算的趋势线在 asOf 插值。
+    private static func recordedValue(
+        _ windowValue: Double?,
+        trend: SparseTrend?,
+        asOf: Date,
+        calendar: Calendar
+    ) -> Double? {
+        if let windowValue { return windowValue }
+        return trend?.value(asOf: asOf, calendar: calendar)
+    }
+
+    /// 快照的自然日索引：把逐日回算里反复出现的「7 日窗口过滤」从 O(N) 降为 O(log N + k)。
+    /// 同一自然日可能有多条快照，最终按原始下标还原顺序，保证与原 windowSnapshots 逐元素一致。
+    private struct SnapshotDayIndex {
+        /// (自然日, 原数组下标)，按自然日升序、同日按下标升序。
+        private let ordered: [(day: Date, index: Int)]
+        private let snapshots: [DailySnapshot]
+
+        init(snapshots: [DailySnapshot], calendar: Calendar) {
+            self.snapshots = snapshots
+            self.ordered = snapshots.enumerated()
+                .map { (calendar.startOfDay(for: $0.element.date), $0.offset) }
+                .sorted { lhs, rhs in
+                    lhs.day == rhs.day ? lhs.index < rhs.index : lhs.day < rhs.day
+                }
+        }
+
+        /// 返回落在 [asOf-6, asOf] 自然日窗口内的快照，顺序与原数组一致。
+        func window(asOf: Date, calendar: Calendar) -> [DailySnapshot] {
+            let end = calendar.startOfDay(for: asOf)
+            guard let start = calendar.date(byAdding: .day, value: -6, to: end) else { return [] }
+            var lower = 0
+            var upper = ordered.count
+            while lower < upper {
+                let mid = (lower + upper) / 2
+                if ordered[mid].day < start { lower = mid + 1 } else { upper = mid }
+            }
+            let first = lower
+            upper = ordered.count
+            while lower < upper {
+                let mid = (lower + upper) / 2
+                if ordered[mid].day <= end { lower = mid + 1 } else { upper = mid }
+            }
+            let last = lower
+            guard first < last else { return [] }
+            let indices = (first..<last).map { ordered[$0].index }.sorted()
+            return indices.map { snapshots[$0] }
+        }
     }
 
     private static func usableSamples(
@@ -1095,5 +1236,3 @@ enum BodyAgeEngine {
         min(max(value, lower), upper)
     }
 }
-
-// configured by qoder

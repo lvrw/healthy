@@ -29,11 +29,13 @@ enum WaterShared {
         defaults.set(ids, forKey: pendingKey)
     }
 
-    static func takePending() -> [String] {
+    /// 只读取待补写队列，不修改队列本身。
+    /// 删除必须由调用方在「写入 HealthKit 成功」之后按 id 逐个调用 removePending(id:)；
+    /// 这样写失败时 id 仍留在队列里，下次启动可重试，绝不会提前抹掉导致丢数据。
+    /// 按 id 删除而非整体清空，也避免误清新写入队列的项目。
+    static func pendingIDs() -> [String] {
         guard let defaults else { return [] }
-        let ids = defaults.stringArray(forKey: pendingKey) ?? []
-        defaults.set([String](), forKey: pendingKey)
-        return ids
+        return defaults.stringArray(forKey: pendingKey) ?? []
     }
 
     /// 写入一杯 300ml 的饮水样本。

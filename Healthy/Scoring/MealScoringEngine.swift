@@ -110,6 +110,12 @@ struct MealEvaluation: Sendable, Equatable {
     /// 0–100，越高越健康。
     var score: Double
     /// 是否判定为「健康」（达到健康线且没有硬性不健康因素）。
+    ///
+    /// 设计说明（有意与 `score` 分离，不是口径 bug）：`score` 是 0–100 的**连续量**，
+    /// 经过 clamp 后用于排序、展示与档位；`isHealthy` 是**规则判定**，除健康线外还硬性排除
+    /// 夜宵与时段偏离（`hasTimingPenalty`）。因此一餐营养分很高、却落在错误时段时，
+    /// 会出现「分数高但判定不健康」——这是刻意的：吃得干净 ≠ 吃得合时，规则判定不因
+    /// 扣分被 clamp 抹平而放行。二者服务不同消费方，故不做统一。
     var isHealthy: Bool
     /// 结论文案（优秀 / 良好 / 一般 / 需注意）。
     var level: String
@@ -228,6 +234,8 @@ enum MealScoringEngine {
         else { level = "需注意" }
 
         // 健康 = 达到健康线，且没有夜宵 / 用餐时段偏离这类硬性因素。
+        // 有意使用未 clamp 前的 hasTimingPenalty 做规则判定：分数经 clamp 后被抹平的时段扣分，
+        // 不应让「营养分高但吃错时间」的一餐翻案成健康。参见 MealEvaluation.isHealthy 的设计说明。
         let isHealthy = score >= config.mealHealthyThreshold
             && slot != .lateNightSnack
             && !hasTimingPenalty

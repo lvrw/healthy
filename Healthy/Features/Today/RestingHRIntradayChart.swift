@@ -53,7 +53,8 @@ struct RestingHRIntradayChart: View {
                         xStart: .value("入睡", sleepWindow.start),
                         xEnd: .value("起床", sleepWindow.end)
                     )
-                    .foregroundStyle(.purple.opacity(0.12))
+                    // S3：睡眠时段底色接 AppPalette.sleep，与睡眠分期 / 睡眠卡同一紫。
+                    .foregroundStyle(AppPalette.sleep.opacity(0.12))
                 }
                 ForEach(points) { point in
                     AreaMark(
@@ -62,17 +63,19 @@ struct RestingHRIntradayChart: View {
                     )
                     .foregroundStyle(
                         LinearGradient(
-                            colors: [.orange.opacity(0.25), .orange.opacity(0.02)],
+                            colors: [AppPalette.sky.opacity(0.25), AppPalette.sky.opacity(0.02)],
                             startPoint: .top,
                             endPoint: .bottom
                         )
                     )
                     .interpolationMethod(.catmullRom)
-                    LineMark(
-                        x: .value("时间", point.date),
-                        y: .value("心率", point.heartRate)
-                    )
-                    .foregroundStyle(.orange.opacity(0.8))
+                LineMark(
+                    x: .value("时间", point.date),
+                    y: .value("心率", point.heartRate)
+                )
+                // S3：心率统一蓝系（AppPalette.sky），与趋势页静息心率线同源，
+                // 避免与「压力 = AppPalette.orange」的语义撞色。
+                .foregroundStyle(AppPalette.sky.opacity(0.8))
                     .lineStyle(StrokeStyle(lineWidth: 2))
                     .interpolationMethod(.catmullRom)
                 }
@@ -83,13 +86,13 @@ struct RestingHRIntradayChart: View {
                 }
                 if let selectedPoint {
                     RuleMark(x: .value("选中", selectedPoint.date))
-                        .foregroundStyle(.orange.opacity(0.35))
+                        .foregroundStyle(AppPalette.sky.opacity(0.35))
                         .lineStyle(StrokeStyle(lineWidth: 1))
                     PointMark(
                         x: .value("时间", selectedPoint.date),
                         y: .value("心率", selectedPoint.heartRate)
                     )
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(AppPalette.sky)
                     .symbolSize(80)
                 }
             }
@@ -125,7 +128,7 @@ struct RestingHRIntradayChart: View {
                            x >= 0, x <= geometry[plotFrame].width {
                             Label("睡眠", systemImage: "bed.double.fill")
                                 .font(.system(size: 9, weight: .medium))
-                                .foregroundStyle(.purple)
+                                .foregroundStyle(AppPalette.sleep)
                                 .position(
                                     x: geometry[plotFrame].origin.x + x,
                                     y: geometry[plotFrame].origin.y + 10

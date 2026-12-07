@@ -7,13 +7,13 @@ struct AutonomicSummaryCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            AppSectionHeader(title: "自主神经概览", icon: "waveform.path.ecg", tint: .pink)
+            AppSectionHeader(title: "自主神经概览", icon: "waveform.path.ecg", tint: AppPalette.pink)
             HStack(alignment: .top, spacing: 0) {
                 metricColumn(
                     title: "今日平均 HRV",
                     summary: hrv,
                     unit: "ms",
-                    tint: .pink,
+                    tint: AppPalette.pink,
                     higherIsBetter: true
                 )
                 Divider()
@@ -23,7 +23,7 @@ struct AutonomicSummaryCard: View {
                     title: "静息心率",
                     summary: restingHR,
                     unit: "次/分",
-                    tint: .orange,
+                    tint: AppPalette.orange,
                     higherIsBetter: false
                 )
             }
@@ -44,7 +44,7 @@ struct AutonomicSummaryCard: View {
                 .foregroundStyle(.secondary)
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(summary.latest.map { "\(Int($0.rounded()))" } ?? "—")
-                    .font(AppType.display(22))
+                    .font(AppType.rounded(.title2))
                     .contentTransition(.numericText())
                 Text(unit)
                     .font(.caption2)
@@ -94,12 +94,12 @@ struct AutonomicSummaryCard: View {
                 let isGood = higherIsBetter ? delta >= 0 : delta <= 0
                 HStack(spacing: 3) {
                     Image(systemName: delta >= 0 ? "arrow.up.right" : "arrow.down.right")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(AppType.tiny.weight(.bold))
                     Text("vs 近7天 \(rounded >= 0 ? "+" : "")\(rounded)")
                         .font(.caption2.weight(.medium))
                         .contentTransition(.numericText())
                 }
-                .foregroundStyle(isGood ? Color.green : Color.red)
+                .foregroundStyle(isGood ? AppPalette.greenText : AppPalette.redText)
             } else {
                 Text("近 7 天均值 —")
                     .font(.caption2)

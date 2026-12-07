@@ -23,9 +23,8 @@ struct SleepDayView: View {
     private var dip: Double? {
         let sleepEnd = intervals.map(\.end).max()
         return SleepAnalysisEngine.dipPercentForDay(
-            avgHR: snapshot.avgHR,
+            baselineHR: SleepAnalysisEngine.baselineRestingHR(history.map(\.restingHR)),
             sleepHR: snapshot.sleepAvgHR,
-            sleepHours: snapshot.sleepTotalH,
             dayKey: snapshot.dayKey,
             sleepEnd: sleepEnd
         )
@@ -52,14 +51,14 @@ struct SleepDayView: View {
                 progress: (snapshot.sleepTotalH ?? 0) / config.sleepTargetHours,
                 title: "睡眠时长",
                 caption: "目标 \(String(format: "%.1f", config.sleepTargetHours)) 小时",
-                tint: .indigo
+                tint: AppPalette.sleep
             )
             MetricRing(
                 text: summary.qualityScore.map { "\(Int($0.rounded()))" } ?? "—",
                 progress: (summary.qualityScore ?? 0) / 100,
                 title: "睡眠质量",
                 caption: "效率 + 恢复性展示合成",
-                tint: .purple
+                tint: AppPalette.purple
             )
         }
         .frame(maxWidth: .infinity)
@@ -68,7 +67,7 @@ struct SleepDayView: View {
 
     private var conclusionCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            AppSectionHeader(title: "昨晚结论", icon: "text.alignleft", tint: .indigo)
+            AppSectionHeader(title: "昨晚结论", icon: "text.alignleft", tint: AppPalette.sleep)
             ForEach(conclusions, id: \.self) { line in
                 Text("· \(line)")
                     .font(.subheadline)
@@ -114,36 +113,38 @@ struct SleepDayView: View {
 
     private var dimensionsCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            AppSectionHeader(title: "五维拆解", icon: "slider.horizontal.3", tint: .indigo)
+            // S3：五维拆解与节标题全部接 AppPalette 语义档（睡眠 = sleep 紫），
+            // 不再用系统 indigo/teal/purple/blue——深色模式不会各提亮一套。
+            AppSectionHeader(title: "五维拆解", icon: "slider.horizontal.3", tint: AppPalette.sleep)
             dimensionRow(
                 label: "时长",
                 progress: (snapshot.sleepTotalH ?? 0) / config.sleepHighTargetHours,
                 value: snapshot.sleepTotalH.map { String(format: "%.1f / %.1f 小时", $0, config.sleepTargetHours) } ?? "—",
-                tint: .indigo
+                tint: AppPalette.sleep
             )
             dimensionRow(
                 label: "效率",
                 progress: snapshot.sleepEfficiency ?? 0,
                 value: snapshot.sleepEfficiency.map { String(format: "%.0f%%", $0 * 100) } ?? "—",
-                tint: .teal
+                tint: AppPalette.teal
             )
             dimensionRow(
                 label: "深睡",
                 progress: stageProgress(stageRatio(snapshot.deepH), cap: 0.23),
                 value: stageRatio(snapshot.deepH).map { String(format: "%.0f%% · 参考 13–23%%", $0 * 100) } ?? "—",
-                tint: .indigo
+                tint: AppPalette.sleep
             )
             dimensionRow(
                 label: "REM",
                 progress: stageProgress(stageRatio(snapshot.remH), cap: 0.25),
                 value: stageRatio(snapshot.remH).map { String(format: "%.0f%% · 参考 20–25%%", $0 * 100) } ?? "—",
-                tint: .purple
+                tint: AppPalette.purple
             )
             dimensionRow(
                 label: "规律性",
                 progress: midpointSD.map { max(0, 1 - $0 / 120) } ?? 0,
                 value: midpointSD.map { String(format: "±%.0f 分钟（近 7 天中点波动）", $0) } ?? "—",
-                tint: .blue
+                tint: AppPalette.sky
             )
         }
         .appCard()
@@ -183,7 +184,7 @@ struct SleepDayView: View {
 
     private var hypnogramCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            AppSectionHeader(title: "睡眠分期", icon: "chart.bar.doc.horizontal.fill", tint: .indigo)
+            AppSectionHeader(title: "睡眠分期", icon: "chart.bar.doc.horizontal.fill", tint: AppPalette.sleep)
             HypnogramChart(intervals: intervals)
             HStack(spacing: 10) {
                 ForEach([SleepStageKind.deep, .core, .rem, .awake], id: \.self) { stage in
@@ -212,7 +213,7 @@ struct SleepDayView: View {
         let total = hoursByStage.values.reduce(0, +)
         let order: [SleepStageKind] = [.deep, .rem, .core, .awake]
         return VStack(alignment: .leading, spacing: 10) {
-            AppSectionHeader(title: "恢复性睡眠构成", icon: "battery.100.bolt", tint: .purple)
+            AppSectionHeader(title: "恢复性睡眠构成", icon: "battery.100.bolt", tint: AppPalette.purple)
             GeometryReader { geometry in
                 HStack(spacing: 2) {
                     ForEach(order, id: \.self) { stage in
@@ -250,12 +251,12 @@ struct SleepDayView: View {
 
     private var heartRateCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            AppSectionHeader(title: "睡眠心率与 dip", icon: "heart.fill", tint: .pink)
+            AppSectionHeader(title: "睡眠心率与夜间心率下降", icon: "heart.fill", tint: AppPalette.pink)
             if let avg = snapshot.sleepAvgHR {
                 let level = SleepAnalysisEngine.heartRateLevel(avg)
                 HStack(alignment: .firstTextBaseline) {
                     Text("\(Int(avg.rounded()))")
-                        .font(.system(size: 34, weight: .bold, design: .rounded))
+                        .font(AppType.rounded(.largeTitle))
                         .contentTransition(.numericText())
                     Text("次/分 · \(level.label)")
                         .font(.subheadline)
@@ -279,21 +280,22 @@ struct SleepDayView: View {
                     .foregroundStyle(.secondary)
             }
             HStack {
-                Text("心率 dip")
+                Text("夜间心率下降")
                     .font(.subheadline.weight(.medium))
                 Spacer()
                 if let dip {
                     let level = SleepAnalysisEngine.dipLevel(dip)
                     Text(String(format: "%.0f%% · %@", dip, level.label))
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(level == .low ? Color.orange : Color.green)
+                        // S5/S3：状态色接语义档，不再用系统 green/orange。
+                        .foregroundStyle(level == .low ? AppPalette.orange : AppPalette.green)
                 } else {
                     Text("无数据")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
             }
-            Text("dip = (日间心率 − 睡眠心率) / 日间心率；日间心率由全天均值推算，属估算，睡眠尚未结束（当天进行中）时显示为无数据。参考：<10% 偏低 · 10–20% 正常 · >20% 优秀。")
+            Text("夜间心率下降 = (近 3 天平均静息心率 − 睡眠平均心率) / 近 3 天平均静息心率；基线取过去 3 天的静息心率读数均值，属估算，睡眠尚未结束（当天进行中）时显示为无数据。参考：<10% 偏低 · 10–20% 正常 · >20% 优秀。")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
@@ -312,11 +314,11 @@ struct SleepDayView: View {
                     .fill(Color.primary.opacity(0.06))
                     .frame(height: 8)
                 Capsule()
-                    .fill(Color.pink.opacity(0.3))
+                    .fill(AppPalette.pink.opacity(0.3))
                     .frame(width: max(0, (position(maxValue) - position(minValue)) * width), height: 8)
                     .offset(x: position(minValue) * width)
                 Circle()
-                    .fill(Color.pink)
+                    .fill(AppPalette.pink)
                     .frame(width: 14, height: 14)
                     .overlay(Circle().strokeBorder(Color(.systemBackground), lineWidth: 2))
                     .offset(x: position(avg) * width - 7)

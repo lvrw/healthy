@@ -9,7 +9,23 @@ import Foundation
 /// 这里按「名称品类 + 实际容量」给出缺省值，规则是**只补 0 值**：
 /// 已登记真实数据的条目（瑞幸等）保持原值，不会被估算覆盖；
 /// 麦咖啡官方不公示咖啡因，其专属命名走 `MccafeCaffeineEstimate` 的品类 + 杯型口径。
+///
+/// 职责边界（三套口径如何收敛为一套）：
+/// 1. 优先级最高：打卡页手填 / 营养库已有的真实咖啡因值（`perPortion.caffeineMg > 0`），直接保留；
+/// 2. 麦咖啡产品：转交权威口径 `MccafeCaffeineEstimate.authoritativeMg`，按杯型取值，不按 ml 折算；
+/// 3. 其它饮品：本文件的「品类系数 × 水量」通用估算。
+/// 对外统一入口是 `unifiedCaffeineMg(for:)`；饮食识别、打卡页等入口应经此取值，
+/// 不要各自按杯型或手填另立一套口径。
 enum DrinkIntakeEstimator {
+
+    /// 咖啡因估算的**统一门面**：全 App 估算咖啡因只走这一个入口。
+    /// 内部按固定优先级收敛三套口径——真实值 > 麦咖啡权威值 > 通用品类系数，
+    /// 保证同一杯饮品在打卡页、饮食识别、批量补齐里记入相同的 mg。
+    /// - Parameter item: 一条饮品记录；非饮品返回 0。
+    /// - Returns: 咖啡因毫克。
+    static func unifiedCaffeineMg(for item: MealItem) -> Double {
+        caffeineMg(for: item)
+    }
     /// 咖啡因品类系数表（毫克 / 毫升），按顺序匹配，先命中先用。
     /// 系数来自常见公示值：美式 ≈ 0.36（450ml / 164mg）、拿铁 ≈ 0.22（450ml / 99mg）、
     /// 茶饮 ≈ 0.10、可乐 ≈ 0.10（330ml / 34mg）、浓缩咖啡 ≈ 2.0（30ml / 60mg）。
@@ -92,7 +108,8 @@ enum DrinkIntakeEstimator {
         // 若走通用匹配会得到 0（只补了水、没补咖啡因）。改用麦咖啡专属估算，
         // 与咖啡因打卡页同一口径（按品类 + 杯型，牛奶 / 燕麦奶仍为 0）。
         if MccafeCaffeineEstimate.isExclusiveName(name) {
-            return MccafeCaffeineEstimate.estimatedMg(for: item.name)
+            // 走权威门面：麦咖啡只认 MccafeCaffeineEstimate 的杯型口径（见文件头职责边界）。
+            return MccafeCaffeineEstimate.authoritativeMg(for: item.name)
         }
         guard let profile = caffeineProfiles.first(where: { profile in
             profile.keywords.contains { name.contains($0) }
@@ -117,10 +134,15 @@ enum DrinkIntakeEstimator {
     /// 给一样食物补齐水量与咖啡因，只填空缺（0 值），已有数据原样保留。
     /// 非饮品（饭菜 / 固体食物）本身含有的水显式归零：只统计单独饮用的水，
     /// 避免整餐汇总、健康 App 写回与饮水合并时把它当成一杯水重复统计。
-    static func applying(to item: MealItem) -> MealItem {
+    /// - Parameter preservingUserValues: 用户在编辑页 / 识别结果页显式填写的非零值是权威输入。
+    ///   传 true 时非饮品不再把水归零（用户手动给一碗粥记 850ml 水不能被抹掉）；
+    ///   默认 false 保持识别补齐口径，估算链路仍要把饭菜的水清掉。
+    static func applying(to item: MealItem, preservingUserValues: Bool = false) -> MealItem {
         var copy = item
         guard isDrink(item) else {
-            copy.perPortion.waterMl = 0
+            if !preservingUserValues || copy.perPortion.waterMl <= 0 {
+                copy.perPortion.waterMl = 0
+            }
             return copy
         }
         if copy.perPortion.waterMl <= 0 {
@@ -133,7 +155,7 @@ enum DrinkIntakeEstimator {
     }
 
     /// 批量补齐（识别结果、补充食材、记录编辑共用）。
-    static func applying(to items: [MealItem]) -> [MealItem] {
-        items.map { applying(to: $0) }
+    static func applying(to items: [MealItem], preservingUserValues: Bool = false) -> [MealItem] {
+        items.map { applying(to: $0, preservingUserValues: preservingUserValues) }
     }
 }

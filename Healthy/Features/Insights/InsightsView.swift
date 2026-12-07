@@ -48,7 +48,9 @@ struct InsightsView: View {
 
     @Query(sort: \DailyMetrics.dayKey) private var metrics: [DailyMetrics]
     @Query private var scores: [DailyScore]
-    @Query private var checkIns: [ActionCheckIn]
+    /// 洞察只需要近 60 天打卡（最短 14 天样本门槛）。
+    /// 原先全表查会把打卡表里的食物照片 blob（实测约 14.7MB）一起读进内存。
+    @Query(ActionQuery.actionWindowCheckIns) private var checkIns: [ActionCheckIn]
     @Query private var moodEntries: [MoodEntry]
     @Environment(\.openURL) private var openURL
     /// 实时摄入合计需要用 modelContext 补齐老打卡 syncID。
@@ -261,6 +263,36 @@ struct InsightsView: View {
         )
     }
 
+    /// 与下方柱状图同一批日子（近 30 天）的符合 / 不符合统计。
+    /// 之前文案直接读 `selectedImpact`（`evaluate` 的 60 天口径），会出现
+    /// 「文案说符合 11 天、图里只有 4 根橙柱」的两套口径；改为从 trendPoints
+    /// 原地统计，数字与可见柱形严格同源。
+    private var trendStats: (met: Int, notMet: Int, metAverage: Double?, notMetAverage: Double?)? {
+        let points = trendPoints
+        guard !points.isEmpty else { return nil }
+        let met = points.filter { $0.status == .met }
+        let notMet = points.filter { $0.status == .notMet }
+        return (
+            met.count,
+            notMet.count,
+            met.isEmpty ? nil : met.map(\.stress).reduce(0, +) / Double(met.count),
+            notMet.isEmpty ? nil : notMet.map(\.stress).reduce(0, +) / Double(notMet.count)
+        )
+    }
+
+    /// 趋势卡标题文案：某一组没有可用均值时只报天数，不硬凑 0。
+    private func trendStatsText(
+        _ stats: (met: Int, notMet: Int, metAverage: Double?, notMetAverage: Double?)
+    ) -> String {
+        let metText = stats.metAverage.map {
+            "符合 \(stats.met) 天，平均压力 \(Int($0.rounded()))"
+        } ?? "符合 \(stats.met) 天"
+        let notMetText = stats.notMetAverage.map {
+            "不符合 \(stats.notMet) 天，平均 \(Int($0.rounded()))"
+        } ?? "不符合 \(stats.notMet) 天"
+        return "近 30 天，\(metText)；\(notMetText)。"
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -304,7 +336,7 @@ struct InsightsView: View {
             AppSectionHeader(
                 title: "智能建议",
                 icon: "sparkles",
-                tint: .orange,
+                tint: AppPalette.orange,
                 trailing: AnyView(
                     Button {
                         showInfo = true
@@ -356,7 +388,7 @@ struct InsightsView: View {
             AppSectionHeader(
                 title: "行动 v.s. 压力趋势",
                 icon: "chart.bar.xaxis",
-                tint: .blue,
+                tint: AppPalette.sky,
                 trailing: AnyView(
                     Menu {
                         Picker("行为", selection: $selectedAction) {
@@ -369,13 +401,14 @@ struct InsightsView: View {
                             .font(.caption)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(Color.blue.opacity(0.1), in: Capsule())
+                            .background(AppPalette.sky.opacity(0.1), in: Capsule())
                     }
                 )
             )
 
-            if let impact = selectedImpact {
-                Text("符合 \(impact.daysMet) 天，平均压力 \(Int(impact.averageStressMet.rounded()))；不符合 \(impact.daysNotMet) 天，平均 \(Int(impact.averageStressNotMet.rounded()))。")
+            if let stats = trendStats, stats.met > 0 || stats.notMet > 0 {
+                // 文案与柱状图同一窗口（近 30 天）：60 天的关联口径只在智能建议 / 关键行动里体现。
+                Text(trendStatsText(stats))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -435,10 +468,15 @@ struct InsightsView: View {
                 }
 
                 HStack(spacing: 14) {
-                    Label("符合「\(displayTitle(selectedAction))」", systemImage: "square.fill")
-                        .foregroundStyle(selectedColor)
-                    Label("不符合", systemImage: "square.fill")
-                        .foregroundStyle(.gray.opacity(0.45))
+                    // 图例色块保留选中色，文字改用系统语义色：彩色文字在浅色白卡上对比度不足 4.5:1。
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.fill").foregroundStyle(selectedColor)
+                        Text("符合「\(displayTitle(selectedAction))」").foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.fill").foregroundStyle(.gray.opacity(0.45))
+                        Text("不符合").foregroundStyle(.secondary)
+                    }
                 }
                 .font(.caption2)
             }
@@ -452,7 +490,7 @@ struct InsightsView: View {
             AppSectionHeader(
                 title: "关键行动",
                 icon: "list.bullet.clipboard",
-                tint: .green,
+                tint: AppPalette.green,
                 trailing: AnyView(
                     Button {
                         showInfo = true
@@ -470,10 +508,10 @@ struct InsightsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             } else {
-                actionSection("积极行动", impacts: Array(summary.positive.prefix(4)), tint: .green)
+                actionSection("积极行动", impacts: Array(summary.positive.prefix(4)), tint: AppPalette.green)
                 if !summary.negative.isEmpty {
                     Divider()
-                    actionSection("消极行动", impacts: Array(summary.negative.prefix(4)), tint: .orange)
+                    actionSection("消极行动", impacts: Array(summary.negative.prefix(4)), tint: AppPalette.orange)
                 }
             }
         }
@@ -506,7 +544,8 @@ struct InsightsView: View {
                         Spacer()
                         Text("影响 \(impact.impact.label)")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(tint)
+                            // 胶囊底色为 tint.opacity(0.12)，文字用主色保证白卡上可读；彩色只留给图标。
+                            .foregroundStyle(.primary)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(tint.opacity(0.12), in: Capsule())
@@ -524,21 +563,30 @@ struct InsightsView: View {
             AppSectionHeader(
                 title: "感受趋势",
                 icon: "face.smiling",
-                tint: .purple
+                tint: AppPalette.purple
             )
 
             if derived?.moodPoints.isEmpty ?? true {
                 Text("过去 60 天里，你记录了 0 天感受。可以在健康 App 的「心理状态」或这里本地记录，之后会显示趋势。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                HStack {
-                    Button("打开健康 App") {
+                // O4：心情打卡入口前置——空态处直达 MoodRecordSheet（默认今天）。
+                // 主操作用系统强调按钮，与首页建议卡的 CTA 同一语言；
+                // 保存后 moodEntries 变化会触发 dataVersion 重算，空态立即切换成趋势图。
+                HStack(spacing: 10) {
+                    Button {
                         openHealthApp()
+                    } label: {
+                        Label("打开健康 App", systemImage: "heart.text.square")
                     }
+                    .buttonStyle(.bordered)
                     Spacer()
-                    Button("本地记录") {
+                    Button {
                         showMoodSheet = true
+                    } label: {
+                        Label("现在记录感受", systemImage: "face.smiling")
                     }
+                    .buttonStyle(.borderedProminent)
                 }
                 .font(.footnote)
             } else {
@@ -551,14 +599,14 @@ struct InsightsView: View {
                         x: .value("日期", point.date, unit: .day),
                         y: .value("心情", point.valence)
                     )
-                    .foregroundStyle(.purple)
+                    .foregroundStyle(AppPalette.purple)
                     .interpolationMethod(.catmullRom)
 
                     PointMark(
                         x: .value("日期", point.date, unit: .day),
                         y: .value("心情", point.valence)
                     )
-                    .foregroundStyle(.purple)
+                    .foregroundStyle(AppPalette.purple)
                     .symbolSize(selectedMoodPoint?.id == point.id ? 90 : 36)
                 }
                 .chartYScale(domain: -1...1)
@@ -613,9 +661,9 @@ struct InsightsView: View {
 
     private var selectedColor: Color {
         if let impact = selectedImpact {
-            return impact.isPositive ? .teal : .orange
+            return impact.isPositive ? AppPalette.teal : AppPalette.orange
         }
-        return .blue
+        return AppPalette.sky
     }
 
     private var selectedActionPoint: ActionTrendPoint? {
@@ -708,6 +756,6 @@ struct InsightInfoView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(.background, in: RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous))
     }
 }

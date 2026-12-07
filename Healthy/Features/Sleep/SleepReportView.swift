@@ -105,7 +105,7 @@ struct SleepReportView: View {
                 .transition(.opacity)
 
                 VStack(alignment: .leading, spacing: 12) {
-                    AppSectionHeader(title: "睡眠小知识", icon: "questionmark.circle.fill", tint: .indigo)
+                    AppSectionHeader(title: "睡眠小知识", icon: "questionmark.circle.fill", tint: AppPalette.sleep)
                     FAQListView(topic: .sleep)
                 }
                 .appCard()

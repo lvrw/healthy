@@ -1,41 +1,57 @@
 import SwiftData
 import SwiftUI
+import UIKit
 
 struct OnboardingView: View {
     @Environment(AppModel.self) private var appModel
+    @Environment(\.openURL) private var openURL
     @AppStorage("healthy.onboarded") private var onboarded = false
     @State private var step = 0
     @State private var isRequesting = false
     @State private var healthMessage: String?
+    /// 健康数据授权是否被拒：为 true 时底部主按钮改为「去系统设置开启」，避免无感跳过。
+    @State private var healthDenied = false
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 24) {
-                HStack(spacing: 6) {
-                    ForEach(0..<3, id: \.self) { index in
-                        Capsule()
-                            .fill(index == step ? Color.accentColor : Color.secondary.opacity(0.2))
-                            .frame(width: index == step ? 18 : 6, height: 6)
-                            .animation(.easeInOut(duration: 0.2), value: step)
+            VStack(spacing: 0) {
+                // R11：引导页正文是全 App 最长的一段，放大后按钮会被挤出可视区。
+                // 正文进 ScrollView，底部按钮固定在滚动区外，几何与改动前逐点一致。
+                GeometryReader { proxy in
+                    ScrollView {
+                        VStack(spacing: 24) {
+                            HStack(spacing: 6) {
+                                ForEach(0..<3, id: \.self) { index in
+                                    Capsule()
+                                        .fill(index == step ? Color.accentColor : Color.secondary.opacity(0.2))
+                                        .frame(width: index == step ? 18 : 6, height: 6)
+                                        .animation(.easeInOut(duration: 0.2), value: step)
+                                }
+                            }
+                            .padding(.top, 12)
+
+                            Spacer(minLength: 8)
+
+                            switch step {
+                            case 0:
+                                welcome
+                            case 1:
+                                healthKit
+                            default:
+                                aiSetup
+                            }
+
+                            Spacer(minLength: 8)
+                        }
+                        .padding(24)
+                        .frame(minHeight: proxy.size.height, alignment: .center)
                     }
                 }
-                .padding(.top, 12)
 
-                Spacer(minLength: 8)
-
-                switch step {
-                case 0:
-                    welcome
-                case 1:
-                    healthKit
-                default:
-                    aiSetup
-                }
-
-                Spacer(minLength: 8)
                 footer
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 24)
             }
-            .padding(24)
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
         }
@@ -60,7 +76,7 @@ struct OnboardingView: View {
             .foregroundStyle(.secondary)
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.background, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(.background, in: RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous))
         }
     }
 
@@ -92,6 +108,13 @@ struct OnboardingView: View {
                 Text(healthMessage)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            if healthDenied {
+                Text("未获得读取授权：今日状态、趋势与洞察将无法读取健康数据。可去「系统设置 → 隐私与安全性 → 健康」开启，或跳过使用示例数据。")
+                    .font(.footnote)
+                    // T3：行内警示统一 orangeText（不加底），浅色白底实测 ≥4.5:1。
+                    .foregroundStyle(AppPalette.orangeText)
                     .multilineTextAlignment(.center)
             }
             Text("如果某项数据没有开启，可以在「健康」App 的共享页面里补充授权。")
@@ -130,25 +153,44 @@ struct OnboardingView: View {
                 .buttonStyle(.bordered)
             }
             Spacer()
-            Button(step == 2 ? "开始使用" : "继续") {
-                if step == 2 {
-                    onboarded = true
-                } else {
-                    step += 1
+            // 在授权步被拒时，主按钮改为去系统设置；用户仍可显式选「跳过」，
+            // 但必须主动点击，避免原来「继续」一键无感跳过、进主界面撞三个空态。
+            if step == 1 && healthDenied {
+                VStack(spacing: 8) {
+                    Button("去系统设置开启") { openAppSettings() }
+                        .buttonStyle(.borderedProminent)
+                    Button("跳过，使用示例数据") { step += 1 }
+                        .font(.footnote)
                 }
+            } else {
+                Button(step == 2 ? "开始使用" : "继续") {
+                    if step == 2 {
+                        onboarded = true
+                    } else {
+                        step += 1
+                    }
+                }
+                .buttonStyle(.borderedProminent)
             }
-            .buttonStyle(.borderedProminent)
         }
+    }
+
+    /// 打开本 App 的系统设置页，让用户手动开启健康数据读取权限。
+    private func openAppSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        openURL(url)
     }
 
     private func requestAuthorization() {
         guard !isRequesting else { return }
         isRequesting = true
         healthMessage = nil
+        healthDenied = false
         Task {
             await appModel.requestHealthAuthorization()
             if case .failed(let reason) = appModel.phase {
                 isRequesting = false
+                healthDenied = true
                 healthMessage = reason
                 return
             }
@@ -159,6 +201,7 @@ struct OnboardingView: View {
             case .done(let inserted):
                 healthMessage = "已读取健康数据（新增 \(inserted) 天）。"
             case .failed(let reason):
+                healthDenied = true
                 healthMessage = "读取失败：\(reason)"
             default:
                 healthMessage = "已提交授权。"

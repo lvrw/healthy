@@ -171,4 +171,65 @@ struct FoodGroupTests {
             #expect(items[0].portionUnit == "ml")
         }
     }
+
+    // MARK: - 勾选「不匹配营养库」
+
+    @Test func applyLocalAuthorityKeepsAISnapshotForUnmatch() {
+        // 命中本地库后仍保留 AI 原始值，供用户勾选「不匹配营养库」时还原。
+        let aiItem = MealItem(name: "麦当劳吉士蛋麦满分", portionAmount: 130, portionUnit: "g",
+                             perPortion: IntakeNutrition(energyKcal: 888))
+        let item = FoodRecognitionService.applyLocalAuthority(to: [aiItem], custom: [localMcD]).items[0]
+        #expect(item.libraryMatch?.libraryName == "吉士蛋麦满分")
+        #expect(item.libraryMatch?.usesLibrary == true)
+        #expect(item.libraryMatch?.alternate.name == "麦当劳吉士蛋麦满分")
+        #expect(item.libraryMatch?.alternate.portionAmount == 130)
+        #expect(item.libraryMatch?.alternate.nutrition.energyKcal == 888)
+    }
+
+    @Test func togglingLibraryMatchRestoresAIValuesAndBack() {
+        let aiItem = MealItem(name: "麦当劳吉士蛋麦满分", portionAmount: 130, portionUnit: "g",
+                             perPortion: IntakeNutrition(energyKcal: 888))
+        var item = FoodRecognitionService.applyLocalAuthority(to: [aiItem], custom: [localMcD]).items[0]
+
+        item.toggleLibraryMatch()
+        #expect(item.libraryMatch?.usesLibrary == false)
+        #expect(item.name == "麦当劳吉士蛋麦满分")
+        #expect(item.portionAmount == 130)
+        #expect(item.perPortion.energyKcal == 888)
+
+        item.toggleLibraryMatch()
+        #expect(item.libraryMatch?.usesLibrary == true)
+        #expect(item.name == "吉士蛋麦满分")
+        #expect(item.portionAmount == 110)
+        #expect(item.perPortion.energyKcal == 341)
+    }
+
+    @Test func togglingLibraryMatchRefillsDrinkWaterFromAIValues() {
+        // 营养库那份只有容量、没有水分 / 咖啡因；切回 AI 值后要按 AI 的容量重新补齐，
+        // 不能因为切回的是「识别时的原始值」就把饮品当成 0 水 0 咖啡因。
+        let coconut = FoodItem(id: "lk.coconut", name: "生椰拿铁", keywords: [],
+                               portion: "咖啡因118.4mg · 1 大杯 / 450ml",
+                               nutrition: IntakeNutrition(energyKcal: 179))
+        let aiItem = MealItem(name: "生椰拿铁", portionAmount: 350, portionUnit: "ml",
+                              perPortion: IntakeNutrition(energyKcal: 300))
+        // 与 recognizeWithAI 一致：本地校准后再补饮水 / 咖啡因。
+        var item = DrinkIntakeEstimator.applying(
+            to: FoodRecognitionService.applyLocalAuthority(to: [aiItem], custom: [coconut]).items
+        )[0]
+        #expect(item.perPortion.waterMl == 405) // 450ml × 90%
+
+        item.toggleLibraryMatch()
+        #expect(item.name == "生椰拿铁")
+        #expect(item.portionAmount == 350)
+        #expect(item.perPortion.energyKcal == 300)
+        #expect(item.perPortion.waterMl == 315) // 350ml × 90%
+        #expect(item.perPortion.caffeineMg == 69.3) // 315ml × 0.22
+    }
+
+    @Test func unmatchedItemHasNoLibraryMatch() {
+        let aiItem = MealItem(name: "自创料理 XYZ", portionAmount: 200, portionUnit: "g",
+                             perPortion: IntakeNutrition(energyKcal: 123))
+        let item = FoodRecognitionService.applyLocalAuthority(to: [aiItem], custom: [localMcD]).items[0]
+        #expect(item.libraryMatch == nil)
+    }
 }

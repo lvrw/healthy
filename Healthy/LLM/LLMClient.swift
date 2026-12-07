@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 enum LLMErrorKind: String, Sendable, Codable {
     case notConfigured
@@ -75,27 +76,17 @@ actor LLMClient {
         jsonMode: Bool
     ) async throws -> String {
         let chatMessages = messages.map { Message(role: $0.role, content: $0.content) }
-        do {
-            return try await send(
+        // 不自动重试：jsonMode 被拒（400/422）后原样再发一次 POST 是第二次计费请求，
+        // 且不是幂等场景。错误如实上报给调用方；若要降级为纯文本，由调用方显式发起并让用户知情。
+        return try await send(
+            configuration: configuration,
+            body: makeBody(
                 configuration: configuration,
-                body: makeBody(
-                    configuration: configuration,
-                    messages: chatMessages,
-                    maxTokens: maxTokens,
-                    jsonMode: jsonMode
-                )
+                messages: chatMessages,
+                maxTokens: maxTokens,
+                jsonMode: jsonMode
             )
-        } catch let error as LLMError where jsonMode && error.kind == .invalidRequest {
-            return try await send(
-                configuration: configuration,
-                body: makeBody(
-                    configuration: configuration,
-                    messages: chatMessages,
-                    maxTokens: maxTokens,
-                    jsonMode: false
-                )
-            )
-        }
+        )
     }
 
     private func makeBody(
@@ -236,8 +227,10 @@ actor LLMClient {
                         throw LLMClient.statusError(http.statusCode, body: bodyText)
                     }
                     var didYield = false
+                    var rawBody = ""
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }
+                        rawBody += line
                         switch LLMStreamParser.parse(line: line) {
                         case .text(let delta):
                             if !didRecordFirstByte {
@@ -255,7 +248,15 @@ actor LLMClient {
                         }
                     }
                     if !didYield {
-                        // 对端可能忽略了 stream 参数直接返回整段 JSON。
+                        // 对端忽略了 stream 参数时直接返回整段普通 JSON。
+                        // 用已收到的响应体在本地解析出内容，调用方就不必再发一次计费请求。
+                        if let content = try? LLMResponseParser.content(from: Data(rawBody.utf8)),
+                           !content.isEmpty {
+                            continuation.yield(content)
+                            didYield = true
+                        }
+                    }
+                    if !didYield {
                         throw LLMError(kind: .decoding, message: "服务端未返回流式数据")
                     }
                     continuation.finish()
@@ -289,10 +290,38 @@ actor LLMClient {
             configuration: configuration,
             system: system,
             userText: userText,
-            images: images,
+            // 上传前先降采样：原实现最多 9 张全分辨率 JPEG 直接 base64，请求体可达数十 MB。
+            images: Self.downsampleForUpload(images),
             maxTokens: maxTokens
         )
         return try await send(configuration: configuration, bodyData: bodyData)
+    }
+
+    /// 上传前把照片压到长边 ≤1600 像素、单图 JPEG ≤1.2MB，整批设 10MB 预算。
+    /// 对外接口不变，只在构造请求体前做一次有损压缩；解析失败时保留原数据交由服务端判错。
+    /// UIKit 的UIImage / UIGraphicsImageRenderer 可在后台安全使用，故标 nonisolated。
+    private nonisolated static func downsampleForUpload(_ images: [Data]) -> [Data] {
+        let totalBudget = 10 * 1024 * 1024
+        var used = 0
+        return images.map { original in
+            guard let image = UIImage(data: original) else { return original }
+            let longest = max(image.size.width, image.size.height)
+            guard longest > 0 else { return original }
+            // 已用掉一半预算后，后续图片改按 1200 边长压缩，给整批留余量。
+            let sideLimit: CGFloat = used >= totalBudget / 2 ? 1200 : 1600
+            let scale = longest > sideLimit ? sideLimit / longest : 1
+            guard scale < 1 else { return original }
+            let target = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+            let rendered = UIGraphicsImageRenderer(size: target).image { _ in
+                image.draw(in: CGRect(origin: .zero, size: target))
+            }
+            var jpeg = rendered.jpegData(compressionQuality: 0.7) ?? original
+            if jpeg.count > 1_200_000, let lower = rendered.jpegData(compressionQuality: 0.45) {
+                jpeg = lower
+            }
+            used += jpeg.count
+            return jpeg
+        }
     }
 
     /// 构造视觉请求体（JSON Data）。抽成纯函数便于单测断言结构：
@@ -342,7 +371,9 @@ actor LLMClient {
     }
 
     private func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        var didRetry = false
+        // 有限重试：最多 3 次尝试（2 次退避重发），且只对 429 生效。
+        let maxAttempts = 3
+        var attempt = 0
         while true {
             do {
                 let (data, response) = try await session.data(for: request)
@@ -352,9 +383,12 @@ actor LLMClient {
                 if (200..<300).contains(http.statusCode) {
                     return (data, http)
                 }
-                if !didRetry, http.statusCode == 429 {
-                    didRetry = true
-                    try await Task.sleep(for: .milliseconds(700))
+                // 429 = 限流拒绝，请求未进入推理、未计费，可以安全重试。
+                // 但原实现固定 700ms 单次重试，既不看 Retry-After 也没退避抖动，容易持续打爆对端。
+                if http.statusCode == 429, attempt < maxAttempts - 1 {
+                    let delay = Self.retryDelay(for: http, attempt: attempt)
+                    attempt += 1
+                    try await Task.sleep(for: .seconds(delay))
                     continue
                 }
                 throw LLMClient.statusError(http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
@@ -363,17 +397,31 @@ actor LLMClient {
             } catch is CancellationError {
                 throw LLMError(kind: .cancelled, message: "请求已取消")
             } catch let error as URLError {
-                // 超时/连接中断时请求可能已在服务端完成并计费，重试会重复扣费
-                if !didRetry, error.code == .cannotConnectToHost {
-                    didRetry = true
-                    try await Task.sleep(for: .milliseconds(700))
-                    continue
-                }
+                // 超时 / 连接中断时请求可能已在服务端完成并计费：零自动重试，如实上报。
                 throw urlError(error)
             } catch {
                 throw LLMError(kind: .unknown, message: error.localizedDescription)
             }
         }
+    }
+
+    /// 429 的重试等待：优先遵守服务端 Retry-After（秒数或 HTTP 日期），
+    /// 否则按 0.5s × 2^attempt 指数退避并加 ±20% 抖动，统一夹到 0.5–30 秒。
+    private nonisolated static func retryDelay(for response: HTTPURLResponse, attempt: Int) -> TimeInterval {
+        if let header = response.value(forHTTPHeaderField: "Retry-After"), !header.isEmpty {
+            let trimmed = header.trimmingCharacters(in: .whitespaces)
+            if let seconds = Double(trimmed) {
+                return min(30, max(0.5, seconds))
+            }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+            if let date = formatter.date(from: trimmed) {
+                return min(30, max(0.5, date.timeIntervalSinceNow))
+            }
+        }
+        let base = 0.5 * pow(2.0, Double(attempt))
+        return min(30, max(0.5, base + base * Double.random(in: -0.2...0.2)))
     }
 
     static func statusError(_ status: Int, body: String = "") -> LLMError {

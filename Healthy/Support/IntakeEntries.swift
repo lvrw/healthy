@@ -73,12 +73,13 @@ enum IntakeEntryMerger {
 }
 
 /// 打卡页展示用的每日目标 / 上限，存本机偏好。
-/// 评分引擎仍使用 ScoringConfig 里的标准值，这里只影响本页展示与差额计算。
+/// 默认值直接引用 `ScoringConfig`（单一数据源），这里只影响本页展示与差额计算；
+/// 用户改动后的偏好存本机，评分引擎始终使用 ScoringConfig 的标准值。
 enum IntakeGoal {
-    /// 与 ScoringConfig.nutritionWaterTargetMl 一致。
-    static let defaultWaterTargetMl = 1_500.0
-    /// 与 ScoringConfig.nutritionCaffeineLimitMg 一致。
-    static let defaultCaffeineLimitMg = 200.0
+    /// 单一数据源：取评分引擎的每日饮水目标，避免展示默认目标与评分口径双写后分叉。
+    static let defaultWaterTargetMl = ScoringConfig().nutritionWaterTargetMl
+    /// 单一数据源：取评分引擎的全天咖啡因上限，避免展示默认上限与评分口径双写后分叉。
+    static let defaultCaffeineLimitMg = ScoringConfig().nutritionCaffeineLimitMg
 
     static let waterRange: ClosedRange<Double> = 100...10_000
     static let caffeineRange: ClosedRange<Double> = 10...1_000

@@ -339,10 +339,10 @@ struct RootView: View {
                                 .frame(width: 32, height: 32)
                                 .background(
                                     item.tint.opacity(0.12),
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    in: RoundedRectangle(cornerRadius: AppTheme.radius8, style: .continuous)
                                 )
                             Text(item.title)
-                                .font(.system(size: 16, weight: .medium))
+                                .font(AppType.callout.weight(.medium))
                                 .foregroundStyle(.primary)
                             Spacer(minLength: 0)
                             Image(systemName: "chevron.right")

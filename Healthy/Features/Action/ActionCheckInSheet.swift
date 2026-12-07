@@ -21,7 +21,12 @@ struct ActionCheckInSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Query private var allChecks: [ActionCheckIn]
+
+    /// 本 App 当天的打卡（只水 / 咖啡因这一种类型）。
+    /// 原先是 `@Query var allChecks` 全表查打卡表：114 行里有 46 条食物记录带照片，
+    /// 合计约 14.7MB blob，打开打卡页、每次加量落库、每次写回后都会整表重读一遍。
+    /// 改成按 dayKey + kind 的谓词查询后，只取当天几条记录（且不含照片列）。
+    @State private var localEntries: [IntakeEntry] = []
 
     /// 健康 App 当天该类型的全部逐条样本（含健康 App 手动录入、第三方、本 App 回写）。
     @State private var remoteEntries: [IntakeEntry] = []
@@ -50,14 +55,20 @@ struct ActionCheckInSheet: View {
     /// 弹窗内点搜索框会弹键盘、触发网格重建；若按钮被重建，它自身的 @State 归 false 会直接关掉弹窗。
     @State private var showsLuckinPicker = false
     @State private var showsMccafePicker = false
+    /// 打卡 / 写回结果轻提示：保存后立即给可见回执，避免只靠杯子动画导致重复点或放弃。
+    @State private var toastMessage: String?
 
     private var key: String { DayKey.key(for: selectedDate) }
     private var isWater: Bool { kind == .water }
     private var unit: String { isWater ? "ml" : "mg" }
     private var tint: Color {
-        isWater
-            ? Color(red: 0.282, green: 0.663, blue: 0.973)
-            : Color(red: 0.663, green: 0.455, blue: 0.310)
+        // S1：水 / 咖啡因的身份色全库统一走 AppPalette，不再各写一份。
+        isWater ? AppPalette.water : AppPalette.coffee
+    }
+    /// 白字按钮底：水蓝原值上白字只有 ≈2.5:1（16pt semibold 属大字，线 3:1 不达标），
+    /// 换加深一档的 waterDeep（实测 4.1:1）；咖啡棕 3.97:1 本就达标。
+    private var buttonTint: Color {
+        isWater ? AppPalette.waterDeep : AppPalette.coffee
     }
     /// 首帧还没加载配置时直接用默认预设，避免按钮区空白；读过后只读缓存，
     /// 不在 body 里反复走 UserDefaults decode（这是打卡页掉帧的主要来源之一）。
@@ -69,22 +80,6 @@ struct ActionCheckInSheet: View {
         isWater
             ? IntakeGoal.clamp(waterTargetMl, in: IntakeGoal.waterRange)
             : IntakeGoal.clamp(caffeineLimitMg, in: IntakeGoal.caffeineRange)
-    }
-
-    /// 本 App 本地打卡；老数据缺 syncID 时由 load() 先补齐。
-    private var localEntries: [IntakeEntry] {
-        allChecks
-            .filter { $0.dayKey == key && $0.kindRaw == kind.rawValue }
-            .compactMap { check in
-                guard let syncID = check.syncID, !syncID.isEmpty else { return nil }
-                return IntakeEntry(
-                    id: "local-\(syncID)",
-                    date: check.createdAt,
-                    amount: check.amount,
-                    origin: .local,
-                    syncID: syncID
-                )
-            }
     }
 
     /// 合并后的当日记录：健康 App 外部样本 + 本 App 打卡（同一同步 ID 只出现一次）。
@@ -167,14 +162,16 @@ struct ActionCheckInSheet: View {
             }
         }
         .sheet(isPresented: $showsRecords) {
+            // 打卡页自身的记录列表不传 onAdd，避免再套一层打卡页。
             IntakeRecordListView(
                 kind: kind,
                 date: selectedDate,
                 entries: entries,
-                notice: healthKitNotice
-            ) { entry in
-                delete(entry)
-            }
+                notice: healthKitNotice,
+                onDelete: { entry in
+                    delete(entry)
+                }
+            )
         }
         .sheet(
             isPresented: $showsGoalSettings,
@@ -199,6 +196,29 @@ struct ActionCheckInSheet: View {
         } message: {
             Text("记入 \(dateTitle) \(entryTime.formatted(date: .omitted, time: .shortened))，并同步写回健康 App。")
         }
+        .overlay(alignment: .top) {
+            if let toastMessage {
+                Text(toastMessage)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color.black.opacity(0.78), in: Capsule())
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    /// 显示自动消失的轻提示；同一时刻只保留最后一条，避免叠字。
+    @MainActor
+    private func showToast(_ message: String) {
+        toastMessage = message
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.4))
+            if toastMessage == message { toastMessage = nil }
+        }
     }
 
     // MARK: - 顶部栏
@@ -216,11 +236,11 @@ struct ActionCheckInSheet: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "calendar")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(AppType.small.weight(.semibold))
                     Text(dateTitle)
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(AppType.body.weight(.semibold))
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .bold))
+                        .font(AppType.tiny.weight(.bold))
                 }
                 .foregroundStyle(AppPalette.ink)
                 .padding(.horizontal, 14)
@@ -302,12 +322,12 @@ struct ActionCheckInSheet: View {
             } label: {
                 HStack(spacing: 6) {
                     Text(entryTime.formatted(date: .omitted, time: .shortened))
-                        .font(.system(size: 20, weight: .bold))
+                        .font(AppType.sectionTitle.weight(.bold))
                         .monospacedDigit()
                     Image(systemName: showsTimePicker
                           ? "chevron.up.circle.fill"
                           : "chevron.down.circle.fill")
-                        .font(.system(size: 15))
+                        .font(AppType.body)
                         .foregroundStyle(.secondary)
                 }
                 .foregroundStyle(AppPalette.ink)
@@ -334,15 +354,14 @@ struct ActionCheckInSheet: View {
 
     private func amountLabel(total shownTotal: Double) -> some View {
         HStack(alignment: .lastTextBaseline, spacing: 4) {
-            Text("\(Int(shownTotal.rounded()))")
-                .font(.system(size: 64, weight: .heavy, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(AppPalette.ink)
-                .contentTransition(.numericText())
+            // P1：64pt 主数值抽进子视图，下面这行封顶才作用于它的 @ScaledMetric。
+            IntakeAmountValue(value: "\(Int(shownTotal.rounded()))")
             Text(unit)
-                .font(.system(size: 22, weight: .medium))
+                .font(AppType.metricValue.weight(.medium))
                 .foregroundStyle(.gray)
         }
+        // A1：64pt 主数值放大后必须封顶，避免把「本次饮水量」挤出卡片。accessibility1 → xxxLarge。
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
 
     private func goalLabel(total shownTotal: Double) -> some View {
@@ -364,7 +383,7 @@ struct ActionCheckInSheet: View {
             + Text("\(Int(goal.rounded()))\(unit)").fontWeight(.bold)
             + Text(suffix).foregroundStyle(.secondary)
             + Text(tail).fontWeight(.bold))
-            .font(.system(size: 17))
+            .font(AppType.paragraph)
             .foregroundStyle(AppPalette.ink)
     }
 
@@ -386,25 +405,27 @@ struct ActionCheckInSheet: View {
                 } label: {
                     VStack(spacing: 2) {
                         Text(action.title)
-                            .font(.system(size: isWater ? 16 : 14, weight: .semibold))
+                            .font(isWater
+                                  ? AppType.callout.weight(.semibold)
+                                  : AppType.body.weight(.semibold))
                             .lineLimit(1)
                             .minimumScaleFactor(0.7)
                         if !isWater {
                             Text(action.amount > 0 ? "\(Int(action.amount.rounded())) mg" : "无咖啡因")
-                                .font(.system(size: 10, weight: .medium))
+                                .font(AppType.tiny.weight(.medium))
                                 .opacity(0.85)
                         }
                     }
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity, minHeight: 52)
-                    .background(tint, in: Capsule())
+                    .background(buttonTint, in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
             // 固定的瑞幸 / 麦咖啡产品入口：展开按分类分组的选择列表，不占用可编辑快捷项名额。
             if !isWater {
-                LuckinQuickActionButton(tint: tint, isPresented: $showsLuckinPicker)
-                MccafeQuickActionButton(tint: tint, isPresented: $showsMccafePicker)
+                LuckinQuickActionButton(tint: buttonTint, isPresented: $showsLuckinPicker)
+                MccafeQuickActionButton(tint: buttonTint, isPresented: $showsMccafePicker)
             }
         }
     }
@@ -421,10 +442,10 @@ struct ActionCheckInSheet: View {
 
     private func presetLabel(_ title: String, width: CGFloat?) -> some View {
         Text(title)
-            .font(.system(size: 16, weight: .semibold))
+            .font(AppType.callout.weight(.semibold))
             .foregroundStyle(.white)
             .frame(maxWidth: width == nil ? .infinity : width, minHeight: 50)
-            .background(tint, in: Capsule())
+            .background(buttonTint, in: Capsule())
     }
 
     private func recordsButton(count: Int) -> some View {
@@ -433,22 +454,22 @@ struct ActionCheckInSheet: View {
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: isWater ? "drop.fill" : "mug.fill")
-                    .font(.system(size: 18))
+                    .font(AppType.sectionTitle)
                     .foregroundStyle(tint)
                 Text("当日记录")
-                    .font(.system(size: 15, weight: .medium))
+                    .font(AppType.body.weight(.medium))
                 Spacer()
                 Text("\(count)")
-                    .font(.system(size: 15))
+                    .font(AppType.body)
                     .foregroundStyle(.secondary)
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(AppType.body.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
             .foregroundStyle(AppPalette.ink)
             .padding(.horizontal, 20)
             .padding(.vertical, 18)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 30, style: .continuous))
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: AppTheme.radius20, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -473,7 +494,10 @@ struct ActionCheckInSheet: View {
         var succeeded = true
         defer { PerformanceTrace.shared.end(trace, success: succeeded) }
         // 老版本留下的打卡没有 syncID，补齐后才能与健康 App 回写样本对账去重。
-        _ = try? WaterMerge.localRecords(in: context)
+        // 只在首次进入（或换过版本）时扫一次；旧实现每次开页都全表扫打卡表。
+        WaterMerge.backfillSyncIDsIfNeeded(in: context)
+        // 本地记录先落地：不等 HealthKit 返回，杯子与数字立刻有内容。
+        refreshLocalEntries()
         let service = HealthKitService()
         do {
             remoteEntries = try await service.fetchIntakeEntries(kind: kind.rawValue, day: selectedDate)
@@ -485,6 +509,13 @@ struct ActionCheckInSheet: View {
         }
     }
 
+    /// 只查「当天 + 当前类型」的本地打卡；水 / 咖啡因行不含照片，查询代价与总记录数无关。
+    @MainActor
+    private func refreshLocalEntries() {
+        localEntries = LocalIntakeQuery.entries(dayKey: key, kindRaw: kind.rawValue, in: context)
+    }
+
+    @MainActor
     private func addManual() {
         let parsed = Double(manualAmountText.replacingOccurrences(of: ",", with: "."))
         manualAmountText = ""
@@ -492,6 +523,7 @@ struct ActionCheckInSheet: View {
     }
 
     /// 饮品快捷项：除了咖啡因，还要把配置的碳蛋脂一起写回健康 App。
+    @MainActor
     private func add(_ action: IntakeQuickAction) {
         let nutrition = isWater ? nil : action.nutrition
         let nutritionJSON = nutrition.flatMap { value -> String? in
@@ -507,6 +539,7 @@ struct ActionCheckInSheet: View {
         )
     }
 
+    @MainActor
     private func add(
         _ value: Double,
         nutrition: IntakeNutrition? = nil,
@@ -517,7 +550,16 @@ struct ActionCheckInSheet: View {
         // 咖啡因页允许 0mg：记录无咖啡因饮品（牛奶 / 果汁等）的产品营养与含水量；
         // 喝水页仍必须 >0，纯 0ml 的水没有记录意义。
         guard value.isFinite, value > 0 || (kind == .caffeine && value == 0) else { return }
+        // 单次录入上限：防止误输入超长数字（如 1e308）污染当日总量与评分。
+        // 水按一次能喝下的量设 3000ml；咖啡因单杯上限 500mg（全天目标上限 1000mg）。
+        let singleLimit: Double = isWater ? 3_000 : 500
+        guard value <= singleLimit else {
+            showToast("单次\(kind.title)不能超过 \(Int(singleLimit))\(unit)，请检查数量")
+            return
+        }
         let createdAt = combinedTime()
+        // 插入前先记住旧总量：refreshLocalEntries() 之后 total 已含这一笔，不能再加一次。
+        let beforeTotal = total
         let entry = ActionCheckIn(
             dayKey: key,
             kindRaw: kind.rawValue,
@@ -527,9 +569,12 @@ struct ActionCheckInSheet: View {
             nutritionJSON: nutritionJSON
         )
         context.insert(entry)
-        try? context.save()
         guard let syncID = entry.syncID,
-              let syncKind = SyncableCheckInKind(rawValue: kind.rawValue) else { return }
+              let syncKind = SyncableCheckInKind(rawValue: kind.rawValue) else {
+            try? context.save()
+            refreshLocalEntries()
+            return
+        }
         let record = WaterSyncRecord(
             syncID: syncID,
             amountMl: value,
@@ -551,7 +596,6 @@ struct ActionCheckInSheet: View {
                 createdAt: createdAt
             )
             context.insert(waterEntry)
-            try? context.save()
             linkedWaterRecord = WaterSyncRecord(
                 syncID: waterID,
                 amountMl: linkedWaterMl,
@@ -559,6 +603,12 @@ struct ActionCheckInSheet: View {
                 kind: SyncableCheckInKind.water.rawValue
             )
         }
+        // 咖啡因 + 联动喝水只落一次库（原先两次 save，每次都会让整页重新求值）。
+        try? context.save()
+        refreshLocalEntries()
+        // 立即回执：让用户确认这一笔已记下，并显示更新后的当日累计（写回前的本地口径）。
+        let projectedTotal = beforeTotal + value
+        showToast("已记 +\(Int(value.rounded()))\(unit)，今日约 \(Int(projectedTotal.rounded()))/\(Int(goal.rounded()))\(unit)")
         Task {
             let trace = PerformanceTrace.shared.begin(
                 "打卡页 · 写入\(kind.title)到健康App", category: .api
@@ -568,6 +618,11 @@ struct ActionCheckInSheet: View {
                 await WaterCheckInSync.push(record: linkedWaterRecord, context: context)
             }
             PerformanceTrace.shared.end(trace)
+            // 写回结果二次轻提示：读 push 落下的同步状态，失败时给出可见提示。
+            if let status = WaterSyncStatus.message(), status.contains("失败") {
+                showToast(status)
+            }
+            // 写回成功后健康 App 侧多了样本，重新对齐一次列表（本地已先渲染，不会白屏）。
             await load()
         }
     }
@@ -579,16 +634,16 @@ struct ActionCheckInSheet: View {
         let linkedWaterSyncID = syncKind == .caffeine
             ? ActionCheckIn.linkedWaterSyncID(for: syncID)
             : nil
-        let local = allChecks.first(where: {
-            $0.dayKey == key && $0.kindRaw == kind.rawValue && $0.syncID == syncID
-        })
-        let waterLocal = linkedWaterSyncID.flatMap { wid in
-            allChecks.first(where: {
-                $0.dayKey == key && $0.kindRaw == SyncableCheckInKind.water.rawValue && $0.syncID == wid
-            })
+        // 按 syncID 精确定位单行，不再为了删一条而过滤全表打卡（含 14.7MB 照片）。
+        if let local = firstCheck(syncID: syncID) {
+            context.delete(local)
+            try? context.save()
         }
-        if let local { context.delete(local); try? context.save() }
-        if let waterLocal { context.delete(waterLocal); try? context.save() }
+        if let linkedWaterSyncID, let waterLocal = firstCheck(syncID: linkedWaterSyncID) {
+            context.delete(waterLocal)
+            try? context.save()
+        }
+        refreshLocalEntries()
         Task {
             let trace = PerformanceTrace.shared.begin(
                 "打卡页 · 删除\(kind.title)记录", category: .api
@@ -604,6 +659,15 @@ struct ActionCheckInSheet: View {
             PerformanceTrace.shared.end(trace)
             await load()
         }
+    }
+
+    /// 按 syncID 取一条打卡（谓词下推，不带照片列）。
+    @MainActor
+    private func firstCheck(syncID: String) -> ActionCheckIn? {
+        let descriptor = LocalIntakeQuery.descriptor(
+            predicate: #Predicate { $0.syncID == syncID }
+        )
+        return try? context.fetch(descriptor).first
     }
 
     /// 所看日期 + 顶部选中的时刻；查看历史日期时不会把记录错记到今天。
@@ -632,8 +696,8 @@ struct DrinkVolumeSheet: View {
     @FocusState private var isEditing: Bool
     @State private var volumeText: String
 
-    /// 与打卡页咖啡豆同一棕色，容量卡与按钮共用，避免各控件颜色不一。
-    private let coffee = Color(red: 0.663, green: 0.455, blue: 0.310)
+    /// 与打卡页咖啡豆同一棕色（AppPalette.coffee，S1 统一），容量卡与按钮共用。
+    private let coffee = AppPalette.coffee
 
     /// 常用容量档位；基准容量不在档位里时也补进去，方便一键回到「一杯」。
     private var presets: [Double] {
@@ -668,7 +732,7 @@ struct DrinkVolumeSheet: View {
                         // 饮品身份：标题 + 基准说明，去掉重复的大图标，让输入卡成为视觉中心。
                         VStack(spacing: 4) {
                             Text(action.title)
-                                .font(.system(size: 22, weight: .bold, design: .rounded))
+                                .font(AppType.rounded(.title2))
                             Text("一杯约 \(Int(action.baseVolumeMl.rounded())) ml · \(Int(action.amount.rounded())) mg 咖啡因")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
@@ -681,27 +745,19 @@ struct DrinkVolumeSheet: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(.secondary)
 
-                            HStack(spacing: 16) {
-                                stepButton(systemName: "minus", delta: -50,
-                                           label: "减少 50 毫升")
-                                HStack(alignment: .lastTextBaseline, spacing: 4) {
-                                    TextField("", text: $volumeText)
-                                        .textFieldStyle(.plain)
-                                        .keyboardType(.decimalPad)
-                                        .multilineTextAlignment(.center)
-                                        .font(.system(size: 50, weight: .bold, design: .rounded))
-                                        .monospacedDigit()
-                                        .frame(width: 130)
-                                        .focused($isEditing)
-                                        .submitLabel(.done)
-                                        .onSubmit { isEditing = false }
-                                    Text("ml")
-                                        .font(.title3.weight(.semibold))
-                                        .foregroundStyle(.secondary)
+                            DrinkVolumeInputRow(
+                                volumeText: $volumeText,
+                                isEditing: $isEditing,
+                                tint: coffee,
+                                onStep: { delta in
+                                    setVolume((volume ?? action.baseVolumeMl) + delta)
                                 }
-                                stepButton(systemName: "plus", delta: 50,
-                                           label: "增加 50 毫升")
-                            }
+                            )
+                            // A1 + A2：封顶只包「步进按钮 + TextField + 单位」这个数值单元
+                            // （50pt 输入框放大后要保证「1200」这类四位数看得全）。
+                            // A2：上方问句与下方档位胶囊是独立正文，出笼自由放大。
+                            // P1：封顶施加在子视图上，子视图的 @ScaledMetric 才吃得到。
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
 
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
@@ -711,10 +767,10 @@ struct DrinkVolumeSheet: View {
                                             isEditing = false
                                         } label: {
                                             Text("\(Int(value)) ml")
-                                                .font(.system(size: 13, weight: .semibold))
+                                                .font(AppType.small.weight(.semibold))
                                                 .padding(.horizontal, 14)
                                                 .padding(.vertical, 8)
-                                                .foregroundStyle(volume == value ? .white : coffee)
+                                                .foregroundStyle(volume == value ? .white : AppPalette.coffeeText)
                                                 .background(
                                                     Capsule().fill(coffee.opacity(volume == value ? 1 : 0.10))
                                                 )
@@ -726,7 +782,7 @@ struct DrinkVolumeSheet: View {
                             }
                         }
                         .padding(18)
-                        .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: AppTheme.cornerRadius, style: .continuous))
 
                         // 换算预览：咖啡因为主值，水与热量作次要行。
                         if let scaled {
@@ -740,7 +796,7 @@ struct DrinkVolumeSheet: View {
                                         .foregroundStyle(.secondary)
                                     Spacer()
                                     Text("\(Int(scaled.amount.rounded()))")
-                                        .font(.system(size: 34, weight: .bold, design: .rounded))
+                                        .font(AppType.rounded(.largeTitle))
                                         .monospacedDigit()
                                         .foregroundStyle(coffee)
                                     Text("mg")
@@ -754,7 +810,7 @@ struct DrinkVolumeSheet: View {
                                 }
                             }
                             .padding(18)
-                            .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                            .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: AppTheme.cornerRadius, style: .continuous))
                         } else {
                             Text("请输入 \(Int(IntakeQuickActionStore.drinkVolumeRange.lowerBound))–\(Int(IntakeQuickActionStore.drinkVolumeRange.upperBound)) ml 之间的容量")
                                 .font(.caption)
@@ -777,7 +833,7 @@ struct DrinkVolumeSheet: View {
                     dismiss()
                 } label: {
                     Text("记录")
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(AppType.cardTitle)
                         .foregroundStyle(.white)
                         .frame(maxWidth: .infinity, minHeight: 50)
                         .background(coffee, in: Capsule())
@@ -798,22 +854,6 @@ struct DrinkVolumeSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-    }
-
-    /// 圆形 ± 步进按钮：按 50 ml 调整，结果钳制在允许范围内。
-    private func stepButton(systemName: String, delta: Double, label: String) -> some View {
-        Button {
-            setVolume((volume ?? action.baseVolumeMl) + delta)
-            isEditing = false
-        } label: {
-            Image(systemName: systemName)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(coffee)
-                .frame(width: 40, height: 40)
-                .background(coffee.opacity(0.10), in: Circle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
     }
 
     private func setVolume(_ value: Double) {
@@ -928,3 +968,84 @@ struct IntakeGlassView: View {
         .animation(.easeInOut(duration: 0.4), value: progress)
     }
 }
+
+/// P1：`@ScaledMetric` 读的是自己被施加位置的环境，同一 body 里的 `.dynamicTypeSize` 封顶对它无效
+/// （实测封顶内外渲染高度一致）。64pt 本次量主数值抽成子视图、由父视图施加封顶后，
+/// AX1 下才真落到 75.3pt，而不是 90.4pt。
+private struct IntakeAmountValue: View {
+    let value: String
+
+    @ScaledMetric(relativeTo: .largeTitle) private var amountValueSize: CGFloat = 64
+
+    var body: some View {
+        Text(value)
+            .font(.system(size: amountValueSize, weight: .heavy, design: .rounded))
+            .monospacedDigit()
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .foregroundStyle(AppPalette.ink)
+            .contentTransition(.numericText())
+    }
+}
+
+/// P1 + A2：容量输入行整体抽成子视图 —— 「步进按钮 + 数字框 + 单位」是一个数值单元，
+/// 抽出来后由父视图（DrinkVolumeSheet）施加 `.dynamicTypeSize` 封顶，
+/// 50pt 字号与 130pt 框宽才会真按 xxxLarge 收敛（否则 AX1 下是 70.6pt / 183pt）。
+private struct DrinkVolumeInputRow: View {
+    @Binding var volumeText: String
+    /// 焦点由外层持有，这里只转发，保持键盘「完成」收起的行为不变。
+    var isEditing: FocusState<Bool>.Binding
+    let tint: Color
+    let onStep: (Double) -> Void
+
+    @ScaledMetric(relativeTo: .largeTitle) private var fieldSize: CGFloat = 50
+    /// 框宽必须容得下**四位数**：`drinkVolumeRange = 1...5_000`，1500 / 2000 / 5000 都是正常路径，
+    /// 而 `TextField` 没有 `minimumScaleFactor`（会横向滚动而非缩字），框窄了就是末位被裁。
+    /// 实测 SF Rounded bold 等宽数字约 0.655 em/位：四位数在 50pt 下宽 **131.0pt**，
+    /// 原基准 130 的余量是 **−1.0pt**（.large 就已经溢出），xxxLarge 下 153.0 vs 152.4 也差 −0.6。
+    /// 改成 150（= 3.0 em）后余量 +19 / +22.8；整行 288 / 320，卡内宽 362，装得下。
+    @ScaledMetric(relativeTo: .largeTitle) private var fieldWidth: CGFloat = 150
+
+    var body: some View {
+        HStack(spacing: 16) {
+            stepButton(systemName: "minus", delta: -50, label: "减少 50 毫升")
+            HStack(alignment: .lastTextBaseline, spacing: 4) {
+                TextField("", text: $volumeText)
+                    .textFieldStyle(.plain)
+                    .keyboardType(.decimalPad)
+                    .multilineTextAlignment(.center)
+                    .font(.system(size: fieldSize, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .frame(minWidth: fieldWidth)
+                    .focused(isEditing)
+                    .submitLabel(.done)
+                    .onSubmit { isEditing.wrappedValue = false }
+                Text("ml")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            stepButton(systemName: "plus", delta: 50, label: "增加 50 毫升")
+        }
+    }
+
+    /// 圆形 ± 步进按钮：按 50 ml 调整；钳制范围由外层 onStep 负责。
+    private func stepButton(systemName: String, delta: Double, label: String) -> some View {
+        Button {
+            onStep(delta)
+            isEditing.wrappedValue = false
+        } label: {
+            Image(systemName: systemName)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 40, height: 40)
+                .background(tint.opacity(0.10), in: Circle())
+                // B6：视觉 40pt 不变，命中区补到 44（WCAG 2.5.5 / HIG）。
+                // 不用 .padding(4)——外框会变 48，xxxLarge 行宽余量只剩 5.2%，贴死红线。
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+}
+

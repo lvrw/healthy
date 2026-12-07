@@ -1,4 +1,5 @@
 import SwiftUI
+import SwiftData
 import UIKit
 
 struct ChatView: View {
@@ -107,15 +108,12 @@ struct ChatView: View {
 
     private var emptyHints: some View {
         VStack(spacing: 16) {
+            // C1：AI 形象改为品牌绿（greenSoft 底 + greenDeep 图标），去橙黄渐变与 glow。
             Image(systemName: "sparkles")
                 .font(.system(size: 24, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(AppPalette.greenDeep)
                 .frame(width: 60, height: 60)
-                .background(
-                    LinearGradient(colors: [.orange, .yellow], startPoint: .topLeading, endPoint: .bottomTrailing),
-                    in: Circle()
-                )
-                .shadow(color: Color.orange.opacity(0.3), radius: 12, y: 4)
+                .background(AppPalette.greenSoft, in: Circle())
             VStack(spacing: 4) {
                 Text("问问 AI")
                     .font(.title3.bold())
@@ -143,9 +141,9 @@ struct ChatView: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
-                        .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous)
                                 .strokeBorder(AppPalette.line, lineWidth: 1)
                         )
                     }
@@ -175,16 +173,14 @@ struct ChatView: View {
             VStack(alignment: .trailing, spacing: 4) {
                 Text(message.content)
                     .font(.subheadline)
-                    .foregroundStyle(.white)
+                    // C1：渐变底改平涂。greenSoft 是自适应软底，深浅两模式文字对比均 ≥10:1
+                    // （greenDeep 平涂配白字仅 2.9:1，不达 4.5:1，故取软底方案）。
+                    .foregroundStyle(AppPalette.ink)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .background(
-                        LinearGradient(
-                            colors: [AppPalette.greenDeep, AppPalette.green],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        AppPalette.greenSoft,
+                        in: RoundedRectangle(cornerRadius: AppTheme.radius20, style: .continuous)
                     )
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .fixedSize(horizontal: false, vertical: true)
@@ -239,15 +235,10 @@ struct ChatView: View {
                     message.status == .failed
                         ? Color.red.opacity(0.06)
                         : AppPalette.surface,
-                    in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: AppTheme.radius20, style: .continuous)
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(
-                            message.status == .failed ? Color.red.opacity(0.25) : AppPalette.line,
-                            lineWidth: 1
-                        )
-                )
+                // C1：白卡按全 App 惯例只用阴影表达层级，不再叠加 strokeBorder；
+                // 失败态保留淡红底即可（原红描边一并去掉）。
                 .shadow(color: message.status == .failed ? .clear : AppPalette.cardShadow, radius: 10, y: 2)
                 .padding(.trailing, 36)
 
@@ -255,7 +246,7 @@ struct ChatView: View {
                     HStack(spacing: 10) {
                         Text("回答失败")
                             .font(.caption2)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(AppPalette.redText)
                         Button {
                             retry()
                         } label: {
@@ -274,14 +265,12 @@ struct ChatView: View {
     }
 
     private var assistantAvatar: some View {
+        // C1：与空态同款品牌绿，去橙黄渐变。
         Image(systemName: "sparkles")
             .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(.white)
+            .foregroundStyle(AppPalette.greenDeep)
             .frame(width: 30, height: 30)
-            .background(
-                LinearGradient(colors: [.orange, .yellow], startPoint: .topLeading, endPoint: .bottomTrailing),
-                in: Circle()
-            )
+            .background(AppPalette.greenSoft, in: Circle())
     }
 
     private func actionsRow(_ message: ChatMessage) -> some View {
@@ -363,15 +352,10 @@ struct ChatView: View {
                     .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(.white)
                     .frame(width: 36, height: 36)
+                    // C1：发送按钮渐变圆改平涂，去掉全页最后一处渐变。
                     .background(
                         canSend
-                            ? AnyShapeStyle(
-                                LinearGradient(
-                                    colors: [AppPalette.greenDeep, AppPalette.green],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
+                            ? AnyShapeStyle(AppPalette.greenDeep)
                             : AnyShapeStyle(AppPalette.ink4.opacity(0.45)),
                         in: Circle()
                     )

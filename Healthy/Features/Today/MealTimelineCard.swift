@@ -82,7 +82,7 @@ struct MealTimelineCard: View {
             if let score {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text("\(Int(score.rounded()))")
-                        .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
+                        .font(AppType.rounded(.largeTitle).monospacedDigit())
                         .foregroundStyle(tint)
                     Text("/ 100")
                         .font(.subheadline)

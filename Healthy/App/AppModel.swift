@@ -14,6 +14,8 @@ final class AppModel {
 
     var phase: SyncPhase = .idle
     private let coordinator: SyncCoordinator
+    /// 派生任务（通知摘要、水印对账等）需要主线程读 SwiftData 快照。
+    private let context: ModelContext
     /// 前台观察喝水数据变化的任务；HealthKit 变化回调只在 App 运行期间投递。
     private var waterObservationTask: Task<Void, Never>?
     /// 观察回调节流：本 App 自己写回也会触发回调，避免刚写完又立刻跑一轮同步。
@@ -22,6 +24,7 @@ final class AppModel {
     private var lastStepRefreshAt: Date = .distantPast
 
     init(context: ModelContext, calendar: Calendar = .current) {
+        self.context = context
         coordinator = SyncCoordinator(context: context, calendar: calendar)
     }
 
@@ -43,7 +46,7 @@ final class AppModel {
             return (false, "这台设备不支持健康数据。")
         }
         do {
-            let status = try await HealthKitService().authorizationRequestStatus()
+            let status = await HealthKitService().authorizationRequestStatus()
             let storedAuth = UserDefaults.standard.integer(forKey: SyncCoordinator.authVersionKey)
             // 新增写入类型（碳水 / 蛋白质 / 脂肪）时读权限没变，
             // getRequestStatusForAuthorization 仍会返回 .unnecessary；
@@ -65,15 +68,51 @@ final class AppModel {
         }
     }
 
-    /// 回前台 / 激活时先走轻量刷新（步数 + 健身三环），不受整体同步的 10 分钟节流限制。
+    /// 回前台 / 激活时先走轻量刷新（步数 + 健身三环合并成一次读写），不受整体同步的 10 分钟节流限制。
     func refreshTodayStepsIfNeeded() async {
         guard Date.now.timeIntervalSince(lastStepRefreshAt) >= 30 else { return }
         lastStepRefreshAt = .now
-        await coordinator.refreshTodaySteps()
-        await coordinator.refreshTodayActivityRings()
+        await coordinator.refreshTodaySnapshot()
+    }
+
+    /// O2：消费主屏小组件「+250ml」按钮排队的饮水打卡。
+    /// 只落 SwiftData（syncID = 队列 id，天然幂等：重复消费按 syncID 跳过）；
+    /// 写回健康 App 由随后的 sync 对账统一完成。队列 id 在打卡成功落库后才移除，
+    /// 中途退出也不会丢点按。
+    func drainWidgetWaterQueue() async {
+        let pending = WidgetWaterData.pending()
+        guard !pending.isEmpty else { return }
+        var inserted = 0
+        for item in pending {
+            // 宏展开需要简单的局部捕获变量，直接在谓词里引用 item 会推断失败。
+            let pendingSyncID = item.id
+            let existing = (try? context.fetchCount(
+                FetchDescriptor<ActionCheckIn>(predicate: #Predicate { $0.syncID == pendingSyncID })
+            )) ?? 0
+            guard existing == 0 else {
+                WidgetWaterData.removePending(id: item.id)
+                continue
+            }
+            context.insert(ActionCheckIn(
+                dayKey: DayKey.key(for: item.date),
+                kindRaw: SyncableCheckInKind.water.rawValue,
+                amount: item.amountMl,
+                syncID: item.id,
+                createdAt: item.date
+            ))
+            WidgetWaterData.removePending(id: item.id)
+            inserted += 1
+        }
+        guard inserted > 0 else { return }
+        try? context.save()
+        appLog(.info, "Sync", "小组件饮水打卡入账 \(inserted) 条")
+        // 立即合并进当日总量并重算评分；写回健康 App 交给随后的同步对账。
+        await WaterCheckInSync.refresh(context: context)
     }
 
     func syncIfNeeded() async {
+        // O2：先把小组件排队的饮水打卡落库，无论本轮同步是否被节流跳过都要消费队列。
+        await drainWidgetWaterQueue()
         await refreshTodayStepsIfNeeded()
         let storedAuth = UserDefaults.standard.integer(forKey: SyncCoordinator.authVersionKey)
         if storedAuth < SyncCoordinator.currentAuthVersion {
@@ -110,6 +149,13 @@ final class AppModel {
     }
 
     private func syncFromWaterChange() async {
+        // 本 App 自己写回健康 App 也会投递观察回调。那一笔已经由打卡链完成
+        // 本地合并与重算，再跑一遍 syncNutritionOnly 会白占主线程 ~800ms，
+        // 正好压在打卡页水杯动画上。自写回后的回调直接跳过。
+        if WaterSyncStatus.isRecentSelfWrite() {
+            appLog(.debug, "Sync", "喝水观察回调来自本 App 写回，跳过重复同步")
+            return
+        }
         let gap = Date.now.timeIntervalSince(lastWaterChangeSyncAt)
         guard gap >= 30 else {
             appLog(.debug, "Sync", "喝水观察回调被节流，距上次 \(Int(gap))s")
@@ -151,6 +197,16 @@ final class AppModel {
             appLog(.error, "Sync", "常规同步失败: \(error.localizedDescription)")
             phase = .failed(error.localizedDescription)
         }
+        // 同步完成后用最新数据刷新本地通知内容（开关关闭时内部为空操作）。
+        await refreshBriefingNotifications()
+    }
+
+    /// O1 晨报 / 晚间回顾通知：进入前台与同步完成后重排，正文用最近可得数据。
+    /// 开关关闭（默认）时直接返回，不触碰通知中心。
+    func refreshBriefingNotifications() async {
+        guard UserDefaults.standard.bool(forKey: LocalNotificationScheduler.enabledDefaultsKey) else { return }
+        let facts = BriefingNotificationFactsLoader.load(context: context)
+        await LocalNotificationScheduler.shared.reschedule(facts: facts)
     }
 
     /// 下拉刷新统一入口：iOS 标准样式下只负责执行页面各自的刷新动作。
@@ -178,5 +234,29 @@ final class AppModel {
             appLog(.error, "Sync", "全量同步失败: \(error.localizedDescription)")
             phase = .failed(error.localizedDescription)
         }
+    }
+}
+
+/// O1：从 SwiftData 取「最近一次同步完成」的那天，组装通知文案的输入快照。
+/// 只在本文件 / App target 使用（SwiftData @Model 不可进测试包），
+/// 后续文案生成是纯函数（BriefingNotification.content），已单独单测。
+@MainActor
+enum BriefingNotificationFactsLoader {
+    static func load(context: ModelContext) -> BriefingNotification.Facts {
+        let metrics = (try? context.fetch(
+            FetchDescriptor<DailyMetrics>(sortBy: [SortDescriptor(\.date)])
+        )) ?? []
+        let scores = (try? context.fetch(FetchDescriptor<DailyScore>())) ?? []
+        // 按日期升序排，最后一条即最近可得的一天（可能是今天的不完整快照，
+        // 也可能是昨天或更早——口径由 BriefingNotification.content 诚实标注）。
+        guard let latest = metrics.last else { return BriefingNotification.Facts() }
+        let score = scores.first { $0.dayKey == latest.dayKey }
+        return BriefingNotification.Facts(
+            dayKey: latest.dayKey,
+            readiness: score?.readiness,
+            stress: score?.stress,
+            sleepHours: latest.sleepTotalH,
+            waterMl: latest.waterTotalMl
+        )
     }
 }

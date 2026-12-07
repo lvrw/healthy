@@ -2,6 +2,13 @@ import SwiftUI
 import SwiftData
 import UIKit
 import PhotosUI
+import AVFoundation
+
+/// 照片项：给 Data 一个稳定 id，删除非末项时 ForEach 的视图身份不会与数组下标错位。
+private struct PhotoItem: Identifiable {
+    let id = UUID()
+    let data: Data
+}
 
 /// 食物识别主界面：拍照 / 相册选图 + 文字描述，按设置走 AI 或本地营养库匹配，
 /// 结果可逐项编辑营养与数量（数字 + 单位），保存后写入本 App 记录并回写健康 App。
@@ -11,18 +18,30 @@ struct FoodRecognitionView: View {
 
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    /// P1-9：日评分卡主数值 38pt 落在档位空隙，等比保留。
+    @ScaledMetric(relativeTo: .largeTitle) private var dayScoreSize: CGFloat = 38
 
     /// 待识别的食物照片（JPEG 压缩数据），支持一次选择/拍摄多张。拍照每次追加，相册可多选。
-    @State private var imageDatas: [Data] = []
+    @State private var imageDatas: [PhotoItem] = []
     /// 相册多选（PhotosPicker）的中间结果：选中项在 onChange 里转成 Data 追加到 imageDatas。
     @State private var photoPickers: [PhotosPickerItem] = []
     @State private var showPhotoLibraryPicker = false
     @State private var description = ""
     @State private var showSourcePicker = false
+    @State private var showCameraDeniedAlert = false
     @State private var pickerSource: CameraImagePicker.Source = .photoLibrary
     @State private var showPicker = false
     @State private var isRecognizing = false
+    /// 识别任务句柄：绑定页面生命周期，离开页面时取消，避免超时请求退出后仍在后台跑。
+    @State private var recognizeTask: Task<Void, Never>?
     @State private var recognized: RecognizedMeal?
+    /// O8：「常用饮食」库（识别保存时自动入库的 FrequentFood），用于入口区的常吃快捷行。
+    /// 只读复用，不新增模型、不改 FrequentFood 的写入逻辑。
+    @Query(sort: \FrequentFood.lastUsedAt, order: .reverse) private var frequentFoods: [FrequentFood]
+    /// 「我的食物 / 品牌分组」库（CustomFood，含 FoodSeed 预置的麦当劳 / 瑞幸条目），
+    /// 供「从营养库选择」入口统计可选数量，实际挑选在 FoodLibraryPickerSheet 内完成。
+    @Query(sort: \CustomFood.name, order: .forward) private var customFoods: [CustomFood]
     /// 识别结果里用户手动勾选「保存」的食物行 id；默认空，未勾选的行不写入「常用饮食」营养库。
     /// 用 MealItem.id 而不是行下标关联，增删行后勾选状态仍对应原食物。
     @State private var librarySelectedIDs: Set<String> = []
@@ -37,6 +56,8 @@ struct FoodRecognitionView: View {
     @State private var scrollToResult = false
     /// 补充食材面板：在识别结果上追加遗漏食物（营养库 / 拍照识别 / 手动）。
     @State private var showSupplement = false
+    /// 营养库直接选择面板：不拍照、不写描述，直接从常见饮食 / 我的食物 / 品牌分组挑食物。
+    @State private var showLibraryPicker = false
 
     /// 用餐时刻：默认「所选日期 + 当前时刻」，用户可改（含补录其他日期）。
     @State private var mealTime: Date
@@ -87,14 +108,26 @@ struct FoodRecognitionView: View {
                 ScrollView {
                     VStack(spacing: 18) {
                         mealMetaSection
+                        libraryEntrySection
                         photoSection
                         descriptionSection
                         recognizeButton
+                        frequentFoodsSection
                         if let errorMessage {
-                            Text(errorMessage)
-                                .font(.footnote)
-                                .foregroundStyle(.red)
-                                .appCard(padding: 14)
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(errorMessage)
+                                    .font(.footnote)
+                                    .foregroundStyle(.red)
+                                Button {
+                                    startRecognition()
+                                } label: {
+                                    Label("重试识别", systemImage: "arrow.clockwise")
+                                        .font(.footnote.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(!canRecognize)
+                            }
+                            .appCard(padding: 14)
                         }
                         if recognized != nil {
                             resultSection(Binding($recognized)!)
@@ -136,21 +169,24 @@ struct FoodRecognitionView: View {
             }
             .confirmationDialog("添加食物照片", isPresented: $showSourcePicker) {
                 if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                    Button("拍照") {
-                        pickerSource = .camera
-                        showPicker = true
-                    }
+                    Button("拍照") { openCamera() }
                 }
                 Button("从相册选择（可多选）") {
                     showPhotoLibraryPicker = true
                 }
                 Button("取消", role: .cancel) {}
             }
+            .alert("相机权限未开启", isPresented: $showCameraDeniedAlert) {
+                Button("去系统设置") { openAppSettings() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("相机访问被拒绝，无法拍照识别。请到「系统设置 → 隐私与安全性 → 相机」为本 App 开启，或改用相册选图。")
+            }
             // 拍照：一次一张，追加到已选列表，可反复拍照凑齐多张。
             .sheet(isPresented: $showPicker) {
                 CameraImagePicker(source: pickerSource) { picked in
                     if let data = picked.jpegData(compressionQuality: 0.7) {
-                        imageDatas.append(data)
+                        imageDatas.append(PhotoItem(data: data))
                     }
                 }
             }
@@ -167,7 +203,7 @@ struct FoodRecognitionView: View {
                         if let data = try? await item.loadTransferable(type: Data.self),
                            let image = UIImage(data: data),
                            let jpeg = image.jpegData(compressionQuality: 0.7) {
-                            imageDatas.append(jpeg)
+                            imageDatas.append(PhotoItem(data: jpeg))
                         }
                     }
                     photoPickers = []
@@ -176,6 +212,8 @@ struct FoodRecognitionView: View {
             .sheet(isPresented: $showRecords) {
                 MealRecordsListView(date: date)
             }
+            // 退出页面即取消在途识别，避免 90s/120s 超时的请求在后台空跑。
+            .onDisappear { recognizeTask?.cancel() }
         }
     }
 
@@ -204,7 +242,7 @@ struct FoodRecognitionView: View {
                             } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: slot.icon)
-                                        .font(.system(size: 11))
+                                        .font(AppType.tiny)
                                     Text(slot.title)
                                         .font(.caption.weight(.medium))
                                 }
@@ -212,7 +250,7 @@ struct FoodRecognitionView: View {
                                 .padding(.vertical, 8)
                                 .background(
                                     selectedSlot == slot ? AppPalette.greenDeep : Color(.secondarySystemGroupedBackground),
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    in: RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous)
                                 )
                                 .foregroundStyle(selectedSlot == slot ? .white : AppPalette.ink2)
                             }
@@ -245,6 +283,69 @@ struct FoodRecognitionView: View {
         }
     }
 
+    /// 营养库可选食物总数：自建食物 + 与自建食物不重名的常用食物（与选择器 / 识别服务同口径）。
+    private var libraryFoodCount: Int {
+        let customNames = Set(customFoods.map { $0.name.lowercased() })
+        let extraFrequent = frequentFoods.filter { !customNames.contains($0.name.lowercased()) }.count
+        return customFoods.count + extraFrequent
+    }
+
+    /// 直接从营养库选食物：不必拍照或写描述，从「常用饮食 / 我的食物 / 品牌分组」多选，
+    /// 选中项进入下方记录清单，改数量 / 餐次后照常记录。营养库为空时整卡隐藏。
+    @ViewBuilder
+    private var libraryEntrySection: some View {
+        let count = libraryFoodCount
+        if count > 0 {
+            VStack(alignment: .leading, spacing: 10) {
+                AppSectionHeader(title: "从营养库选择", icon: "books.vertical.fill", tint: AppPalette.lav)
+                Button {
+                    showLibraryPicker = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "list.bullet.rectangle.portrait.fill")
+                            .font(AppType.sectionTitle)
+                            .foregroundStyle(AppPalette.greenDeep)
+                            .frame(width: 36, height: 36)
+                            .background(
+                                AppPalette.greenSoft,
+                                in: RoundedRectangle(cornerRadius: AppTheme.radius8, style: .continuous)
+                            )
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("打开营养库挑食物")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(AppPalette.ink)
+                            Text("\(count) 种 · 常用饮食 / 我的食物 / 品牌分组")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(
+                        Color(.secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("从营养库选择食物，共 \(count) 种")
+                Text("挑中的食物直接进入记录清单，饮品会自动补水与咖啡因。")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .appCard(padding: 14)
+            .sheet(isPresented: $showLibraryPicker) {
+                FoodLibraryPickerSheet { foods in
+                    addLibraryFoods(foods)
+                }
+            }
+        }
+    }
+
     private var photoSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             AppSectionHeader(title: "食物照片", icon: "camera.fill", tint: AppPalette.greenDeep)
@@ -252,8 +353,8 @@ struct FoodRecognitionView: View {
                 columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
                 spacing: 10
             ) {
-                ForEach(imageDatas.indices, id: \.self) { index in
-                    if let uiImage = UIImage(data: imageDatas[index]) {
+                ForEach(imageDatas) { photo in
+                    if let uiImage = UIImage(data: photo.data) {
                         Image(uiImage: uiImage)
                             .resizable()
                             .scaledToFill()
@@ -262,10 +363,10 @@ struct FoodRecognitionView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                             .overlay(alignment: .topTrailing) {
                                 Button {
-                                    imageDatas.remove(at: index)
+                                    imageDatas.removeAll { $0.id == photo.id }
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
-                                        .font(.system(size: 19))
+                                        .font(AppType.sectionTitle)
                                         .foregroundStyle(.white)
                                         .shadow(radius: 2)
                                 }
@@ -279,7 +380,7 @@ struct FoodRecognitionView: View {
                 } label: {
                     VStack(spacing: 6) {
                         Image(systemName: "plus")
-                            .font(.system(size: 22, weight: .medium))
+                            .font(AppType.metricValue.weight(.medium))
                         Text(imageDatas.isEmpty ? "添加照片" : "继续添加")
                             .font(.caption.weight(.medium))
                     }
@@ -311,9 +412,9 @@ struct FoodRecognitionView: View {
                 .padding(14)
                 .lineLimit(2...4)
                 .background(Color(.secondarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous)
                         .strokeBorder(AppPalette.line, lineWidth: 1)
                 )
             Text(aiEnabled
@@ -326,9 +427,94 @@ struct FoodRecognitionView: View {
         }
     }
 
+    // MARK: - 常吃快捷行（O8）
+
+    /// 快捷行展示的高频常吃项：按保存次数取前 6，次数相同再按最近使用排序。
+    private var frequentQuickPicks: [FrequentFood] {
+        frequentFoods
+            .sorted { lhs, rhs in
+                lhs.useCount != rhs.useCount
+                    ? lhs.useCount > rhs.useCount
+                    : lhs.lastUsedAt > rhs.lastUsedAt
+            }
+            .prefix(6)
+            .map { $0 }
+    }
+
+    /// 「常吃」快捷行：常拍常吃的食物不用再拍照 / 描述一遍，点一下按上次记录的
+    /// 数量与营养填入下方清单，确认（可改份数 / 餐次）后再记录。库为空时整卡隐藏。
+    private var frequentFoodsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            AppSectionHeader(title: "常吃", icon: "clock.arrow.circlepath", tint: AppPalette.greenDeep)
+            Text("点一下按上次的数量填入清单，可在下方改数量后再记录。")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 8)], spacing: 8) {
+                ForEach(frequentQuickPicks) { food in
+                    Button {
+                        addFrequentFood(food)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(food.name)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(AppPalette.ink)
+                                .lineLimit(1)
+                            Text(food.portion)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(
+                            Color(.secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("补记\(food.name)，上次数量\(food.portion)，点按填入清单待确认")
+                }
+            }
+        }
+        .appCard(padding: 14)
+    }
+
+    /// 点按常吃项：复用营养库行的 FoodItem → MealItem 构造（份量文本解析成数值 + 单位，
+    /// 数量沿用上次记录），饮品再补水 / 咖啡因兜底；填入识别结果清单待用户确认，不直接保存。
+    /// 「份 / 个」这类模糊份量解析不出克数时按 100g 兜底（FoodDatabase.parsePortion 既有规则）。
+    private func addFrequentFood(_ food: FrequentFood) {
+        let added = DrinkIntakeEstimator.applying(
+            to: [IngredientSupplementSheet.mealItem(from: food.foodItem)]
+        )
+        if recognized == nil {
+            recognized = RecognizedMeal(items: added, source: .local, rawDescription: description)
+        } else {
+            recognized?.items.append(contentsOf: added)
+        }
+        // 常吃项本就在「常用饮食」库：标记为库来源行，保存时不重复写库。
+        libraryProvidedIDs.formUnion(added.map(\.id))
+        scrollToResult = true
+    }
+
+    /// 营养库选择器确认的几样食物：按 `FoodItem.mealItem` 口径转成记录项（份量解析成数值 + 单位，
+    /// 营养按该份量记），饮品补水量 / 咖啡因后填入记录清单待确认，不直接保存。
+    /// 这些食物本就在营养库里，统一标记为库来源行，保存时不再重复写「常用饮食」。
+    private func addLibraryFoods(_ foods: [FoodItem]) {
+        guard !foods.isEmpty else { return }
+        let added = DrinkIntakeEstimator.applying(to: foods.map(\.mealItem))
+        if recognized == nil {
+            recognized = RecognizedMeal(items: added, source: .local, rawDescription: description)
+        } else {
+            recognized?.items.append(contentsOf: added)
+        }
+        libraryProvidedIDs.formUnion(added.map(\.id))
+        scrollToResult = true
+    }
+
     private var recognizeButton: some View {
         Button {
-            Task { await recognize() }
+            startRecognition()
         } label: {
             HStack(spacing: 8) {
                 if isRecognizing {
@@ -344,7 +530,7 @@ struct FoodRecognitionView: View {
             .padding(.vertical, 14)
             .background(
                 isRecognizing ? AppPalette.greenDeep : (canRecognize ? AppPalette.greenDeep : AppPalette.ink4),
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                in: RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous)
             )
         }
         .buttonStyle(.plain)
@@ -359,6 +545,31 @@ struct FoodRecognitionView: View {
         UIApplication.shared.sendAction(
             #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil
         )
+    }
+
+    /// 拍照前检查相机授权：被拒 / 受限时引导去系统设置，而不是弹一个空白相机。
+    /// 未决定（.notDetermined）直接进 picker，由系统弹授权；CameraImagePicker 内再做一次兜底拦截。
+    private func openCamera() {
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        switch status {
+        case .denied, .restricted:
+            showCameraDeniedAlert = true
+        default:
+            pickerSource = .camera
+            showPicker = true
+        }
+    }
+
+    /// 打开本 App 系统设置页，供用户开启相机权限。
+    private func openAppSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        openURL(url)
+    }
+
+    /// 启动识别并保存任务句柄，供离开页面时取消；重复点击先取消上一笔。
+    private func startRecognition() {
+        recognizeTask?.cancel()
+        recognizeTask = Task { await recognize() }
     }
 
     private func recognize() async {
@@ -382,13 +593,18 @@ struct FoodRecognitionView: View {
             let knownNames = Set((FoodDatabase.all + custom).map { $0.name.lowercased() })
             let extraFrequent = frequent.filter { !knownNames.contains($0.name.lowercased()) }
             let result = try await FoodRecognitionService.recognize(
-                images: imageDatas,
+                images: imageDatas.map(\.data),
                 description: description,
                 custom: custom + extraFrequent
             )
+            // 页面已退出 / 重试已取消时，不再把迟到的结果写回状态。
+            try Task.checkCancellation()
             recognized = result
             // 结果写入后触发一次性滚动定位；onChange 里会重置该标志。
             scrollToResult = true
+        } catch is CancellationError {
+            // 主动取消不视为失败，不弹错误、不清空已展示的结果。
+            return
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -504,8 +720,10 @@ struct FoodRecognitionView: View {
             }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("\(Int(evaluation.score.rounded()))")
-                    .font(.system(size: 38, weight: .bold, design: .rounded).monospacedDigit())
+                    .font(.system(size: dayScoreSize, weight: .bold, design: .rounded).monospacedDigit())
                     .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 Text("/ 100")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -581,7 +799,7 @@ struct FoodRecognitionView: View {
                 .padding(.vertical, 8)
                 .background(
                     AppPalette.red.opacity(0.08),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: AppTheme.radius8, style: .continuous)
                 )
             }
             Button {
@@ -600,7 +818,7 @@ struct FoodRecognitionView: View {
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 14)
-                .background(AppPalette.greenDeep, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(AppPalette.greenDeep, in: RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous))
             }
             .buttonStyle(.plain)
         }
@@ -616,6 +834,8 @@ struct FoodRecognitionView: View {
             var copy = item
             copy.portionUnit = MealItem.normalizeUnit(item.portionUnit)
             copy.portionAmount = max(1, item.portionAmount)
+            // 「不匹配营养库」是识别阶段的临时选择，落库只保留最终取值。
+            copy.libraryMatch = nil
             return copy
         }
         guard !items.isEmpty, items.allSatisfy({ $0.hasValidAmount && !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
@@ -623,8 +843,10 @@ struct FoodRecognitionView: View {
         }
         // 饮品的水量与咖啡因在这里再兜底一次：用户在识别结果里改过份量后，
         // 水量要跟着新容量重算（估算器只在字段为 0 时补，不会覆盖已有真实值）。
+        // preservingUserValues：用户显式填的非零水 / 咖啡因是权威输入，
+        // 不能因为该项不是饮品就被归零（否则手填的水保存后消失）。
         let normalizedMeal = RecognizedMeal(
-            items: DrinkIntakeEstimator.applying(to: items),
+            items: DrinkIntakeEstimator.applying(to: items, preservingUserValues: true),
             source: meal.source,
             rawDescription: meal.rawDescription,
             notice: meal.notice
@@ -654,8 +876,8 @@ struct FoodRecognitionView: View {
             recognitionSource: meal.source.rawValue,
             mealSlotRaw: selectedSlot.rawValue,
             mealScore: evaluation.score,
-            photoData: imageDatas.first.flatMap { Self.persistablePhoto($0) },
-            photoDataList: imageDatas.compactMap { Self.persistablePhoto($0) }
+            photoData: imageDatas.first.flatMap { Self.persistablePhoto($0.data) },
+            photoDataList: imageDatas.compactMap { Self.persistablePhoto($0.data) }
         )
         // 逐样食物一并落库：编辑记录时才能按「每样」改数量并等比改营养。
         // 用补齐过水量 / 咖啡因的清单，保证分项之和与整餐汇总一致。
@@ -908,10 +1130,10 @@ struct FoodRecognitionView: View {
         /// 同 syncID 的咖啡因 / 营养 / 饮水样本一起清理，避免留下孤儿数据。
         private func deleteCaffeine(_ record: ActionCheckIn, syncID: String) {
             let linkedWaterSyncID = ActionCheckIn.linkedWaterSyncID(for: syncID)
-            let allChecks = (try? context.fetch(FetchDescriptor<ActionCheckIn>())) ?? []
-            let waterLocal = allChecks.first {
-                $0.kindRaw == SyncableCheckInKind.water.rawValue && $0.syncID == linkedWaterSyncID
-            }
+            // 按 syncID 谓词查单行即可，不必全表读打卡（含食物照片 blob）。
+            let waterLocal = (try? context.fetch(
+                LocalIntakeQuery.descriptor(predicate: #Predicate { $0.syncID == linkedWaterSyncID })
+            ))?.first
             context.delete(record)
             if let waterLocal { context.delete(waterLocal) }
             do {
@@ -1040,6 +1262,32 @@ struct MealItemEditCard: View {
                  : "请填写实际克数或毫升数，营养按该数量记录")
                 .font(.caption2)
                 .foregroundStyle(item.portionAmount > 0 ? Color(.tertiaryLabel) : AppPalette.red)
+            if let match = item.libraryMatch {
+                // AI 识别命中本地营养库：默认用库值，勾选可切回 AI 识别的名称 / 份量 / 营养。
+                HStack(spacing: 8) {
+                    Button {
+                        item.toggleLibraryMatch()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: match.usesLibrary ? "square" : "checkmark.square.fill")
+                                .foregroundStyle(match.usesLibrary ? Color(.secondaryLabel) : AppPalette.greenDeep)
+                            Text("不匹配营养库")
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(AppPalette.ink2)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("不匹配营养库")
+                    .accessibilityValue(match.usesLibrary ? "未勾选，使用营养库数据" : "已勾选，使用 AI 识别值")
+                    Text(match.usesLibrary
+                         ? "已匹配「\(match.libraryName)」，勾选后改用 AI 识别值"
+                         : "已改用 AI 识别值，取消勾选恢复「\(match.libraryName)」")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                }
+            }
             if showsLibrarySave {
                 HStack(spacing: 8) {
                     Button {
@@ -1162,7 +1410,7 @@ private struct CaffeineRecordCard: View {
         return f
     }()
 
-    private static let tint = Color(red: 0.663, green: 0.455, blue: 0.310)
+    private static let tint = AppPalette.coffee
 
     private var nutrition: IntakeNutrition { record.nutrition }
     private var title: String {
@@ -1179,7 +1427,7 @@ private struct CaffeineRecordCard: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(Self.tint.opacity(0.14))
-                        .foregroundStyle(Self.tint)
+                        .foregroundStyle(AppPalette.coffeeText)
                         .clipShape(Capsule())
                     Text(Self.formatter.string(from: record.createdAt))
                         .font(.caption.weight(.medium))
@@ -1189,7 +1437,7 @@ private struct CaffeineRecordCard: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(Self.tint.opacity(0.12))
-                        .foregroundStyle(Self.tint)
+                        .foregroundStyle(AppPalette.coffeeText)
                         .clipShape(Capsule())
                 }
                 Text(title)
@@ -1347,6 +1595,7 @@ private struct MealRecordCard: View {
 private struct IngredientSupplementSheet: View {
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
 
     /// 补充来源分段。
     private enum Source: String, CaseIterable {
@@ -1367,14 +1616,17 @@ private struct IngredientSupplementSheet: View {
     @State private var selectedIDs: Set<String> = []
 
     // 拍照识别来源
-    @State private var photoDatas: [Data] = []
+    @State private var photoDatas: [PhotoItem] = []
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var showSourcePicker = false
     @State private var showPicker = false
     @State private var showPhotoLibraryPicker = false
+    @State private var showCameraDeniedAlert = false
     @State private var pickerSource: CameraImagePicker.Source = .camera
     @State private var photoDescription = ""
     @State private var isRecognizing = false
+    /// 补充识别任务句柄：sheet 退出时取消，避免超时请求后台空跑。
+    @State private var recognizeTask: Task<Void, Never>?
     @State private var recognizeMessage: String?
     @State private var recognizedItems: [MealItem] = []
 
@@ -1425,11 +1677,19 @@ private struct IngredientSupplementSheet: View {
         .presentationDetents([.large])
         .confirmationDialog("添加识别照片", isPresented: $showSourcePicker) {
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                Button("拍照") { pickerSource = .camera; showPicker = true }
+                Button("拍照") { openCamera() }
             }
             Button("从相册选择（可多选）") { showPhotoLibraryPicker = true }
             Button("取消", role: .cancel) {}
         }
+        .alert("相机权限未开启", isPresented: $showCameraDeniedAlert) {
+            Button("去系统设置") { openAppSettings() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("相机访问被拒绝，无法拍照识别。请到「系统设置 → 隐私与安全性 → 相机」为本 App 开启，或改用相册选图。")
+        }
+        // sheet 退出时取消在途识别。
+        .onDisappear { recognizeTask?.cancel() }
     }
 
     private var toolbar: some View {
@@ -1474,6 +1734,25 @@ private struct IngredientSupplementSheet: View {
         }
     }
 
+    /// 拍照前检查相机授权：被拒 / 受限时引导去系统设置，而不是弹一个空白相机。
+    /// 未决定（.notDetermined）直接进 picker，由系统弹授权，CameraImagePicker 内再做兜底。
+    private func openCamera() {
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        switch status {
+        case .denied, .restricted:
+            showCameraDeniedAlert = true
+        default:
+            pickerSource = .camera
+            showPicker = true
+        }
+    }
+
+    /// 打开本 App 系统设置页，供用户开启相机权限。
+    private func openAppSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        openURL(url)
+    }
+
     private func confirmAdd() {
         switch source {
         case .library:
@@ -1488,15 +1767,9 @@ private struct IngredientSupplementSheet: View {
     }
 
     /// FoodItem → MealItem：份量解析成数值 + 单位，营养按该份量记。
+    /// 实际转换口径统一在 `FoodItem.mealItem`，这里只做调用方兼容包装。
     static func mealItem(from food: FoodItem) -> MealItem {
-        let portion = FoodDatabase.parsePortion(from: food.portion)
-        return MealItem(
-            name: food.name,
-            portionAmount: portion.amount,
-            portionUnit: portion.unit,
-            perPortion: food.nutrition,
-            imageURL: food.imageURL
-        )
+        food.mealItem
     }
 
     // MARK: - 营养库来源
@@ -1520,7 +1793,7 @@ private struct IngredientSupplementSheet: View {
                         } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: selectedIDs.contains(food.id) ? "checkmark.circle.fill" : "circle")
-                                    .font(.system(size: 20))
+                                    .font(AppType.sectionTitle)
                                     .foregroundStyle(selectedIDs.contains(food.id) ? AppPalette.greenDeep : AppPalette.ink4)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(food.name).font(.subheadline.weight(.medium)).foregroundStyle(AppPalette.ink)
@@ -1549,14 +1822,14 @@ private struct IngredientSupplementSheet: View {
                 .font(.caption).foregroundStyle(.secondary)
 
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                ForEach(photoDatas.indices, id: \.self) { index in
-                    if let uiImage = UIImage(data: photoDatas[index]) {
+                ForEach(photoDatas) { photo in
+                    if let uiImage = UIImage(data: photo.data) {
                         Image(uiImage: uiImage).resizable().scaledToFill()
                             .frame(width: 104, height: 104).clipped()
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                             .overlay(alignment: .topTrailing) {
-                                Button { photoDatas.remove(at: index) } label: {
-                                    Image(systemName: "xmark.circle.fill").font(.system(size: 19))
+                                Button { photoDatas.removeAll { $0.id == photo.id } } label: {
+                                    Image(systemName: "xmark.circle.fill").font(AppType.sectionTitle)
                                         .foregroundStyle(.white).shadow(radius: 2)
                                 }.buttonStyle(.plain).padding(5)
                             }
@@ -1564,7 +1837,7 @@ private struct IngredientSupplementSheet: View {
                 }
                 Button { showSourcePicker = true } label: {
                     VStack(spacing: 6) {
-                        Image(systemName: "plus").font(.system(size: 22, weight: .medium))
+                        Image(systemName: "plus").font(AppType.metricValue.weight(.medium))
                         Text(photoDatas.isEmpty ? "添加照片" : "继续添加").font(.caption.weight(.medium))
                     }
                     .foregroundStyle(AppPalette.greenDeep).frame(width: 104, height: 104)
@@ -1580,7 +1853,8 @@ private struct IngredientSupplementSheet: View {
                 .lineLimit(1...3)
 
             Button {
-                Task { await recognize() }
+                recognizeTask?.cancel()
+                recognizeTask = Task { await recognize() }
             } label: {
                 HStack(spacing: 8) {
                     if isRecognizing { ProgressView() } else { Image(systemName: "sparkles") }
@@ -1594,30 +1868,40 @@ private struct IngredientSupplementSheet: View {
             .buttonStyle(.plain).disabled(!canRecognize)
 
             if let recognizeMessage {
-                Text(recognizeMessage).font(.footnote).foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(recognizeMessage).font(.footnote).foregroundStyle(.orange)
+                    Button {
+                        recognizeTask?.cancel()
+                        recognizeTask = Task { await recognize() }
+                    } label: {
+                        Label("重试识别", systemImage: "arrow.clockwise").font(.footnote.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!canRecognize)
+                }
             }
 
             if !recognizedItems.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("识别到 \(recognizedItems.count) 样，可删掉不需要的再补充：")
                         .font(.caption.weight(.medium)).foregroundStyle(AppPalette.ink)
-                    ForEach(recognizedItems.indices, id: \.self) { index in
+                    ForEach(recognizedItems) { item in
                         HStack(spacing: 8) {
                             Image(systemName: "fork.knife").font(.caption).foregroundStyle(AppPalette.greenDeep)
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(recognizedItems[index].name.isEmpty ? "未命名食物" : recognizedItems[index].name)
+                                Text(item.name.isEmpty ? "未命名食物" : item.name)
                                     .font(.subheadline).foregroundStyle(AppPalette.ink)
-                                Text(recognizedItems[index].portionText)
+                                Text(item.portionText)
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Button { recognizedItems.remove(at: index) } label: {
+                            Button { recognizedItems.removeAll { $0.id == item.id } } label: {
                                 Image(systemName: "minus.circle").foregroundStyle(.red)
                             }.buttonStyle(.plain)
                         }
                         .padding(.horizontal, 12).padding(.vertical, 8)
                         .background(Color(.secondarySystemGroupedBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: AppTheme.radius8, style: .continuous))
                     }
                     Button {
                         onAdd(recognizedItems, false)
@@ -1634,7 +1918,7 @@ private struct IngredientSupplementSheet: View {
         .padding(AppTheme.cardMargin)
         .sheet(isPresented: $showPicker) {
             CameraImagePicker(source: pickerSource) { picked in
-                if let data = picked.jpegData(compressionQuality: 0.7) { photoDatas.append(data) }
+                if let data = picked.jpegData(compressionQuality: 0.7) { photoDatas.append(PhotoItem(data: data)) }
             }
         }
         .photosPicker(isPresented: $showPhotoLibraryPicker, selection: $photoItems, maxSelectionCount: 9, matching: .images)
@@ -1644,7 +1928,7 @@ private struct IngredientSupplementSheet: View {
                     if let data = try? await item.loadTransferable(type: Data.self),
                        let image = UIImage(data: data),
                        let jpeg = image.jpegData(compressionQuality: 0.7) {
-                        photoDatas.append(jpeg)
+                        photoDatas.append(PhotoItem(data: jpeg))
                     }
                 }
                 photoItems = []
@@ -1663,16 +1947,19 @@ private struct IngredientSupplementSheet: View {
             let known = Set((FoodDatabase.all + custom).map { $0.name.lowercased() })
             let extraFrequent = frequentFoods.map(\.foodItem).filter { !known.contains($0.name.lowercased()) }
             let result = try await FoodRecognitionService.recognize(
-                images: photoDatas,
+                images: photoDatas.map(\.data),
                 description: photoDescription,
                 custom: custom + extraFrequent
             )
+            try Task.checkCancellation()
             recognizedItems = result.items
             if result.items.isEmpty {
                 recognizeMessage = "没有识别出食物，补充文字描述或改用营养库选择。"
             } else if let notice = result.notice {
                 recognizeMessage = notice
             }
+        } catch is CancellationError {
+            return
         } catch {
             recognizeMessage = "识别失败：\(error.localizedDescription)"
         }
@@ -1812,7 +2099,7 @@ private struct MealRecordDetailView: View {
             if photos.isEmpty {
                 HStack(spacing: 12) {
                     Image(systemName: "photo")
-                        .font(.system(size: 24))
+                        .font(AppType.metricValue)
                         .foregroundStyle(AppPalette.greenDeep)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("这条记录没有照片")
@@ -1825,7 +2112,7 @@ private struct MealRecordDetailView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(16)
-                .background(AppPalette.greenSoft.opacity(0.35), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(AppPalette.greenSoft.opacity(0.35), in: RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous))
             } else {
                 TabView {
                     ForEach(photos.indices, id: \.self) { index in
@@ -1862,10 +2149,8 @@ private struct MealRecordDetailView: View {
             }
             .foregroundStyle(scoreTint)
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("\(Int(evaluation.score.rounded()))")
-                    .font(.system(size: 72, weight: .bold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(scoreTint)
+                // P1：72pt 主分抽进子视图，父视图的封顶才作用于它的 @ScaledMetric。
+                MealScoreNumber(score: Int(evaluation.score.rounded()), tint: scoreTint)
                 Text("/ 100")
                     .font(.title3)
                     .foregroundStyle(.secondary)
@@ -1878,6 +2163,9 @@ private struct MealRecordDetailView: View {
                     .foregroundStyle(scoreTint)
                     .clipShape(Capsule())
             }
+            // A1 + A2：封顶只包「72pt 主分 + / 100 + 等级胶囊」这一行 —— 它们是同一个视觉单元。
+            // notes 列表与免责说明是独立正文，放大不会撑破卡片，出笼自由放大。
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             if !evaluation.notes.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(evaluation.notes, id: \.self) { note in
@@ -2022,6 +2310,8 @@ private struct MealRecordEditor: View {
     @State private var validationMessage: String?
     /// 补充食材面板：营养库 / 拍照识别 / 手动，追加到当前食材清单。
     @State private var showSupplement = false
+    /// P1-9：本餐评分小卡数值 30pt 落在档位空隙，等比保留。
+    @ScaledMetric(relativeTo: .title) private var mealScoreSize: CGFloat = 30
 
     init(record: ActionCheckIn) {
         self.record = record
@@ -2127,7 +2417,7 @@ private struct MealRecordEditor: View {
                     } label: {
                         VStack(spacing: 4) {
                             Image(systemName: s.icon)
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(AppType.body.weight(.semibold))
                             Text(s.title)
                                 .font(.subheadline.weight(.medium))
                         }
@@ -2170,7 +2460,7 @@ private struct MealRecordEditor: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .bold))
+                            .font(AppType.tiny.weight(.bold))
                         Text("添加")
                             .font(.caption.weight(.semibold))
                     }
@@ -2217,13 +2507,13 @@ private struct MealRecordEditor: View {
                     .padding(.vertical, 7)
                     .background(
                         Color(.tertiarySystemFill),
-                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: AppTheme.radius8, style: .continuous)
                     )
                 Button {
                     removeItem(at: index)
                 } label: {
                     Image(systemName: "minus.circle.fill")
-                        .font(.system(size: 18))
+                        .font(AppType.sectionTitle)
                         .foregroundStyle(items.count > 1 ? AppPalette.red : Color(.tertiaryLabel))
                 }
                 .buttonStyle(.plain)
@@ -2239,7 +2529,7 @@ private struct MealRecordEditor: View {
                     .padding(.vertical, 7)
                     .background(
                         Color(.tertiarySystemFill),
-                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: AppTheme.radius8, style: .continuous)
                     )
                     .frame(maxWidth: 96)
                 Picker("单位", selection: $items[index].portionUnit) {
@@ -2340,7 +2630,8 @@ private struct MealRecordEditor: View {
         guard items.indices.contains(index), items.count > 1 else { return }
         let id = items[index].id
         withAnimation(.easeInOut(duration: 0.18)) {
-            items.remove(at: index)
+            // remove(at:) 有返回值，显式丢弃，避免与 withAnimation 的返回值混淆。
+            _ = items.remove(at: index)
         }
         if expandedItemID == id { expandedItemID = nil }
     }
@@ -2359,9 +2650,11 @@ private struct MealRecordEditor: View {
             }
             HStack(spacing: 12) {
                 Text(String(format: "%.0f", evaluation.score))
-                    .font(.system(size: 30, weight: .bold))
+                    .font(.system(size: mealScoreSize, weight: .bold))
                     .monospacedDigit()
                     .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(evaluation.level)
                         .font(.subheadline.weight(.semibold))
@@ -2417,7 +2710,9 @@ private struct MealRecordEditor: View {
         }
         // 保存前再补一次饮品水量 / 咖啡因：编辑页新增或改过份量的饮品要带上这两项，
         // 它们会随整餐一起写回健康 App（水、咖啡因各一条样本）。
-        items = DrinkIntakeEstimator.applying(to: cleaned)
+        // preservingUserValues：用户显式填的非零水 / 咖啡因是权威输入，
+        // 不能因为该项不是饮品就被归零（修复：编辑水 850 保存后又变回 0）。
+        items = DrinkIntakeEstimator.applying(to: cleaned, preservingUserValues: true)
         let total = effectiveNutrition
         let note = composedNoteKeepingDescription()
         saving = true
@@ -2455,5 +2750,24 @@ private struct MealRecordEditor: View {
             await MealCheckInSync.push(record: syncRecord, context: context)
             dismiss()
         }
+    }
+}
+
+/// P1：`@ScaledMetric` 读的是自己被施加位置的环境，同一 body 里的 `.dynamicTypeSize` 封顶对它无效
+/// （实测封顶内外渲染高度一致）。把 72pt 主分抽成子视图、由父视图施加封顶后，
+/// AX1 下才真落到 84.7pt（三位数约 147pt，不再触发 minimumScaleFactor 反缩）。
+private struct MealScoreNumber: View {
+    let score: Int
+    let tint: Color
+
+    @ScaledMetric(relativeTo: .largeTitle) private var scoreHeroSize: CGFloat = 72
+
+    var body: some View {
+        Text("\(score)")
+            .font(.system(size: scoreHeroSize, weight: .bold, design: .rounded))
+            .monospacedDigit()
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .minimumScaleFactor(0.6)
     }
 }

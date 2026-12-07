@@ -1,5 +1,4 @@
 import Testing
-@testable import Healthy
 
 /// 饮食记录里的麦咖啡必须同时记录水与咖啡因（此前只补了水，咖啡因为 0）。
 struct MccafeDrinkCaffeineTests {

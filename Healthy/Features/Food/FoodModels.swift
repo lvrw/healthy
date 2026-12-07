@@ -7,6 +7,24 @@ struct PortionValue: Sendable, Equatable {
     var unit: String
 }
 
+/// 一份食物的完整取值快照（名称 / 数量 / 营养 / 图片），
+/// 用于「不匹配营养库」时在 AI 识别值与营养库值之间互换。
+struct MealItemSnapshot: Codable, Sendable, Equatable {
+    var name: String
+    var portionAmount: Double
+    var portionUnit: String
+    var nutrition: IntakeNutrition
+    var imageURL: String?
+}
+
+/// AI 识别命中本地营养库时的校准信息：命中的库名、当前用的是不是库值、以及另一套取值。
+/// 保存记录前会清空，不进入历史记录。
+struct LibraryMatch: Codable, Sendable, Equatable {
+    var libraryName: String
+    var usesLibrary: Bool
+    var alternate: MealItemSnapshot
+}
+
 /// 一次识别出的「单样食物」。数量直接记为「数值 + 单位」（如 300g），
 /// 营养对应该数量；用户改数量时营养等比缩放，不再有「份数」这一层。
 /// 可编解码：保存记录时把每样食物写入 `ActionCheckIn.mealItemsJSON`，
@@ -23,6 +41,8 @@ struct MealItem: Identifiable, Sendable, Codable {
     var perPortion: IntakeNutrition
     /// 官网产品图片 URL，匹配到本地库时从 FoodItem / CustomFood 继承；AI 原生返回的为 nil。
     var imageURL: String?
+    /// 命中本地营养库时的校准信息；nil 表示未命中，没有可切换的另一套数据。
+    var libraryMatch: LibraryMatch?
 
     /// 解码时对新增字段做兜底（旧 JSON 缺字段不至于整条解析失败）。
     init(from decoder: Decoder) throws {
@@ -37,10 +57,12 @@ struct MealItem: Identifiable, Sendable, Codable {
         portionUnit = measured.unit
         perPortion = try c.decodeIfPresent(IntakeNutrition.self, forKey: .perPortion) ?? .zero
         imageURL = try c.decodeIfPresent(String.self, forKey: .imageURL)
+        libraryMatch = try c.decodeIfPresent(LibraryMatch.self, forKey: .libraryMatch)
     }
 
     init(id: String = UUID().uuidString, name: String, portionAmount: Double,
-         portionUnit: String, perPortion: IntakeNutrition, imageURL: String? = nil) {
+         portionUnit: String, perPortion: IntakeNutrition, imageURL: String? = nil,
+         libraryMatch: LibraryMatch? = nil) {
         self.id = id
         self.name = name
         let measured = Self.measured(portionAmount, unit: portionUnit)
@@ -48,6 +70,7 @@ struct MealItem: Identifiable, Sendable, Codable {
         self.portionUnit = measured.unit
         self.perPortion = perPortion
         self.imageURL = imageURL
+        self.libraryMatch = libraryMatch
     }
 
     /// 构造 / 解码时的统一换算：kg → g、L → ml（数值同步放大，营养不变），
@@ -128,6 +151,40 @@ struct MealItem: Identifiable, Sendable, Codable {
         }
         perPortion = perPortion.scaled(by: clamped / old)
         portionAmount = clamped
+    }
+
+    /// 切换「是否使用本地营养库数据」：当前字段与另一套快照互换。
+    /// 还原的一方是校准前的 AI 值，饮品的水量 / 咖啡因按同一规则重新补齐，避免切回后变 0。
+    mutating func toggleLibraryMatch() {
+        guard var match = libraryMatch else { return }
+        let current = MealItemSnapshot(
+            name: name, portionAmount: portionAmount, portionUnit: portionUnit,
+            nutrition: perPortion, imageURL: imageURL
+        )
+        name = match.alternate.name
+        portionAmount = match.alternate.portionAmount
+        portionUnit = match.alternate.portionUnit
+        perPortion = match.alternate.nutrition
+        imageURL = match.alternate.imageURL
+        self = DrinkIntakeEstimator.applying(to: self)
+        match.alternate = current
+        match.usesLibrary.toggle()
+        libraryMatch = match
+    }
+}
+
+extension FoodItem {
+    /// 营养库条目 → 记录项：份量文本解析成「数值 + 单位」，营养按该份量记。
+    /// 营养库选择器与「补充食材」共用同一份转换口径，避免两处解析规则漂移。
+    var mealItem: MealItem {
+        let parsed = FoodDatabase.parsePortion(from: portion)
+        return MealItem(
+            name: name,
+            portionAmount: parsed.amount,
+            portionUnit: parsed.unit,
+            perPortion: nutrition,
+            imageURL: imageURL
+        )
     }
 }
 

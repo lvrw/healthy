@@ -152,5 +152,3 @@ enum NutritionMerge {
         return result > 0 ? result : nil
     }
 }
-
-// configured by qoder

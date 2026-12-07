@@ -11,8 +11,22 @@ struct ShareCardView: View {
     let metrics: DailyMetrics?
 
     @Environment(\.dismiss) private var dismiss
+    /// iPad / 横屏用大一档分享卡尺寸，避免固定尺寸在大屏上显得局促。
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var template: Template = .status
     @State private var renderedImage: Image?
+
+    /// P1-9：展示数字用 @ScaledMetric 跟随系统辅助字号，不再写死 pt。
+    @ScaledMetric(relativeTo: .largeTitle) private var statusWordSize: CGFloat = 64
+    @ScaledMetric(relativeTo: .title) private var sleepTitleSize: CGFloat = 44
+    @ScaledMetric(relativeTo: .title3) private var statValueSize: CGFloat = 30
+
+    /// 分享图尺寸：紧凑宽度沿用原型 320×420；常规宽度（iPad / 横屏）按同一比例放大到 400×525。
+    private var cardSize: CGSize {
+        horizontalSizeClass == .regular
+            ? CGSize(width: 400, height: 525)
+            : CGSize(width: 320, height: 420)
+    }
 
     var body: some View {
         NavigationStack {
@@ -26,7 +40,7 @@ struct ShareCardView: View {
                     .pickerStyle(.segmented)
 
                     card
-                        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: AppTheme.radius20, style: .continuous))
                         .shadow(color: .black.opacity(0.18), radius: 18, x: 0, y: 8)
 
                     if let renderedImage {
@@ -65,9 +79,9 @@ struct ShareCardView: View {
     @MainActor
     private func render() async {
         let renderer = ImageRenderer(
+            // P1-9：不再强制 .dynamicTypeSize(.large) 锁死字号，分享图跟随用户辅助字号。
             content: card
                 .environment(\.colorScheme, .light)
-                .environment(\.dynamicTypeSize, .large)
         )
         renderer.scale = 3
         if let uiImage = renderer.uiImage {
@@ -102,7 +116,7 @@ struct ShareCardView: View {
                 .foregroundStyle(.white.opacity(0.7))
         }
         .padding(24)
-        .frame(width: 320, height: 420, alignment: .topLeading)
+        .frame(width: cardSize.width, height: cardSize.height, alignment: .topLeading)
         .background(
             LinearGradient(
                 colors: [Color.indigo, Color.teal.opacity(0.85)],
@@ -116,8 +130,10 @@ struct ShareCardView: View {
         let presentation = TodayStatusPresentation.make(stress: score?.stress)
         return VStack(alignment: .leading, spacing: 14) {
             Text(presentation.word)
-                .font(.system(size: 64, weight: .bold, design: .rounded))
+                .font(.system(size: statusWordSize, weight: .bold, design: .rounded))
                 .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
             HStack(alignment: .top, spacing: 28) {
                 statBlock("身体状态", score?.readiness)
                 statBlock("压力", score?.stress)
@@ -138,8 +154,10 @@ struct ShareCardView: View {
         )
         return VStack(alignment: .leading, spacing: 14) {
             Text("睡眠日报")
-                .font(.system(size: 44, weight: .bold, design: .rounded))
+                .font(.system(size: sleepTitleSize, weight: .bold, design: .rounded))
                 .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
             HStack(alignment: .top, spacing: 28) {
                 statBlock("时长", metrics?.sleepTotalH, unit: "h", digits: 1)
                 statBlock(
@@ -168,8 +186,10 @@ struct ShareCardView: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(value.map { String(format: "%.\(digits)f%@", $0, unit) } ?? "—")
-                .font(.system(size: 30, weight: .semibold, design: .rounded))
+                .font(.system(size: statValueSize, weight: .semibold, design: .rounded))
                 .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
             Text(title)
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.75))

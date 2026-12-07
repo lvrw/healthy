@@ -7,6 +7,8 @@ import SwiftUI
 /// 现在改为后台算一次，按数据版本失效，body 只读缓存。
 private struct HealthDerived: Sendable {
     let bodyAgeResult: BodyAgeResult
+    /// 近 60 天身体年龄走势（逐日回算 + 7 天平滑，升序）；样本不足时为空数组，UI 隐藏走势卡。
+    let bodyAgeTrend: [BodyAgeSample]
     let baseline: BaselineResult
     let sevenDayAverage: [Double?]
     let bodyCompositionScore: Double?
@@ -15,15 +17,36 @@ private struct HealthDerived: Sendable {
 }
 
 struct HealthProfileView: View {
-    @Query(sort: \DailyMetrics.dayKey, order: .reverse) private var metrics: [DailyMetrics]
-    @Query(sort: \DailyScore.dayKey, order: .reverse) private var scores: [DailyScore]
+    @Query private var metrics: [DailyMetrics]
+    @Query private var scores: [DailyScore]
     @Environment(\.openURL) private var openURL
     /// 全局数据同步入口：顶部下拉刷新时重新拉取 HealthKit 数据并重算评分。
     @Environment(AppModel.self) private var appModel
+
+    /// 身体年龄回算最多用 84 天、走势卡 60 天，120 天足够；再多的历史行只会拖慢首帧 fault。
+    private static let recentDayLimit = 120
+
+    init() {
+        var metricsDescriptor = FetchDescriptor<DailyMetrics>(
+            sortBy: [SortDescriptor(\.dayKey, order: .reverse)]
+        )
+        metricsDescriptor.fetchLimit = Self.recentDayLimit
+        _metrics = Query(metricsDescriptor)
+
+        var scoreDescriptor = FetchDescriptor<DailyScore>(
+            sortBy: [SortDescriptor(\.dayKey, order: .reverse)]
+        )
+        scoreDescriptor.fetchLimit = Self.recentDayLimit
+        _scores = Query(scoreDescriptor)
+    }
     @State private var characteristics = HealthCharacteristics(chronologicalAge: nil, isMale: nil)
     @State private var didLoadCharacteristics = false
     /// 后台算好的派生数据；未就绪时页面显示轻量占位，不再阻塞主线程。
     @State private var derived: HealthDerived?
+
+    /// P1-9：定量展示字号用 @ScaledMetric 跟随系统辅助字号，避免写死 pt 导致 Dynamic Type 失效。
+    @ScaledMetric(relativeTo: .largeTitle) private var bodyAgeValueSize: CGFloat = 40
+    @ScaledMetric(relativeTo: .title2) private var metricValueSize: CGFloat = 30
 
     private func loadCharacteristics(force: Bool = false) async {
         guard force || !didLoadCharacteristics else { return }
@@ -39,14 +62,16 @@ struct HealthProfileView: View {
     private var today: DailyMetrics? { metrics.first }
     private var todayScore: DailyScore? { scores.first }
 
-    /// 派生数据版本：行数、最新写入时间、评分时间、个人资料任一变化才重算。
+    /// 派生数据版本：行数、最新日期、评分时间、个人资料任一变化才重算。
     /// 滚动、选中态等普通重绘直接复用缓存，不再重跑 84 天身体年龄回归。
+    /// 刻意不含 `metrics.first?.updatedAt`：步数 / 三环轻量刷新每次都会改 updatedAt，
+    /// 旧口径下回一次前台能把整页重算触发 3 次（真机日志 12:37 那秒是 140ms / 209ms / 1407ms）。
+    /// 身体年龄只依赖各指标值，行数与评分时间已经覆盖「数据真的变了」这件事。
     private var derivedVersion: String {
         let profile = UserProfile.load()
         return [
             "\(metrics.count)",
             metrics.first?.dayKey ?? "",
-            "\(metrics.first?.updatedAt.timeIntervalSince1970 ?? 0)",
             "\(scores.first?.computedAt.timeIntervalSince1970 ?? 0)",
             "\(profile.birthDate?.timeIntervalSince1970 ?? 0)",
             profile.isMale.map { $0 ? "M" : "F" } ?? "-",
@@ -109,6 +134,13 @@ struct HealthProfileView: View {
         let bodyAgeResult = BodyAgeEngine.evaluate(
             bodyAgeInput, samples: bodyAgeSamples, now: now, calendar: calendar
         )
+        // 走势卡（O3）：复用上面 84 天速度拟合已逐日回算好的样本，截取最近 60 天、
+        // 转升序后做 7 天滑动平均——与衰老速度同一套回算口径与平滑规则。
+        // 样本按最新在前返回；某天凑不满 7 天窗口时引擎本来就会跳过该日。
+        let bodyAgeTrend = BodyAgeEngine.movingAverage(
+            Array(bodyAgeSamples.prefix(BodyAgeScale.trendDisplayDays).reversed()),
+            window: BodyAgeScale.smoothingWindowDays
+        )
 
         let baseline: BaselineResult
         if let latest = snapshots.first {
@@ -150,6 +182,7 @@ struct HealthProfileView: View {
 
         return HealthDerived(
             bodyAgeResult: bodyAgeResult,
+            bodyAgeTrend: bodyAgeTrend,
             baseline: baseline,
             sevenDayAverage: sevenDayAverage,
             bodyCompositionScore: composition,
@@ -170,7 +203,8 @@ struct HealthProfileView: View {
                         ContentUnavailableView(
                             "还没有健康数据",
                             systemImage: "heart.text.square",
-                            description: Text("同步 HealthKit 或载入示例数据后查看。")
+                            // P0-2：示例数据入口在「设置 → 数据管理」，空态必须指向真实可达路径。
+                            description: Text("同步 HealthKit 数据后查看，或前往「设置 → 数据管理」载入示例数据。")
                         )
                         .padding(.top, 60)
                     } else if let derived {
@@ -209,7 +243,11 @@ struct HealthProfileView: View {
         return Group {
             if result.bodyAge != nil {
                 NavigationLink {
-                    BodyAgeDetailView(result: result, notice: characteristics.notice)
+                    BodyAgeDetailView(
+                        result: result,
+                        notice: characteristics.notice,
+                        trend: derived.bodyAgeTrend
+                    )
                 } label: {
                     bodyAgeSummary(result: result)
                 }
@@ -226,7 +264,7 @@ struct HealthProfileView: View {
             AppSectionHeader(
                 title: "身体年龄",
                 icon: "hourglass",
-                tint: .purple,
+                tint: AppPalette.purple,
                 trailing: AnyView(
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
@@ -235,10 +273,10 @@ struct HealthProfileView: View {
             )
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(result.ageText + " 岁")
-                    .font(.system(size: 40, weight: .bold, design: .rounded))
+                    .font(.system(size: bodyAgeValueSize, weight: .bold, design: .rounded))
                     .monospacedDigit()
                     .contentTransition(.numericText())
-                    .foregroundStyle(.purple)
+                    .foregroundStyle(AppPalette.purpleText)
                 Text(result.gapText)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(result.gapColor)
@@ -255,7 +293,7 @@ struct HealthProfileView: View {
                 if result.isAgingSpeedBaseline {
                     Text("基准 · 数据积累中")
                         .font(.caption2.weight(.medium))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(AppPalette.orangeText)
                 } else {
                     Text(result.level?.label ?? "")
                         .font(.caption2)
@@ -269,7 +307,7 @@ struct HealthProfileView: View {
             if let notice = characteristics.notice {
                 Text(notice)
                     .font(.caption2)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(AppPalette.orangeText)
             }
         }
         .appCard()
@@ -277,7 +315,7 @@ struct HealthProfileView: View {
 
     private var bodyAgeMissingCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            AppSectionHeader(title: "身体年龄", icon: "hourglass", tint: .purple)
+            AppSectionHeader(title: "身体年龄", icon: "hourglass", tint: AppPalette.purple)
             Text((characteristics.notice ?? "还无法估算身体年龄：需要先知道出生年份与性别。") + "可在本 App「设置 → 基本资料」直接填写（仅存本机）。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -329,7 +367,7 @@ struct HealthProfileView: View {
         let values = derived.sevenDayAverage
         let baseline = derived.baseline
         return VStack(alignment: .leading, spacing: 12) {
-            AppSectionHeader(title: "心脏健康", icon: "heart.fill", tint: .red)
+            AppSectionHeader(title: "心脏健康", icon: "heart.fill", tint: AppPalette.red)
             metricLine(
                 title: "VO2max",
                 value: values[3].map { String(format: "%.1f ml/kg/min", $0) } ?? "—",
@@ -375,11 +413,11 @@ struct HealthProfileView: View {
     private func energyCard(_ derived: HealthDerived) -> some View {
         let bmr = derived.bmr
         return VStack(alignment: .leading, spacing: 12) {
-            AppSectionHeader(title: "能量消耗", icon: "flame.fill", tint: .orange)
+            AppSectionHeader(title: "能量消耗", icon: "flame.fill", tint: AppPalette.orange)
             HStack(alignment: .top, spacing: 24) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(bmr.map { "\(Int($0.kcal.rounded()))" } ?? "—")
-                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                        .font(.system(size: metricValueSize, weight: .bold, design: .rounded))
                         .monospacedDigit()
                     Text("基础代谢（千卡/天）")
                         .font(.caption)
@@ -387,7 +425,7 @@ struct HealthProfileView: View {
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(today?.activeEnergy.map { "\(Int($0.rounded()))" } ?? "—")
-                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                        .font(.system(size: metricValueSize, weight: .bold, design: .rounded))
                         .monospacedDigit()
                     Text("今日活动消耗（千卡）")
                         .font(.caption)
@@ -420,7 +458,7 @@ struct HealthProfileView: View {
 
     private var faqCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            AppSectionHeader(title: "常见问题", icon: "questionmark.circle.fill", tint: .blue)
+            AppSectionHeader(title: "常见问题", icon: "questionmark.circle.fill", tint: AppPalette.sky)
             FAQListView(topic: .body)
         }
         .appCard()
@@ -441,10 +479,10 @@ struct HealthProfileView: View {
         let total = zones?.total ?? (today?.workoutMinutes ?? 0)
         let count = today?.workoutCount ?? 0
         VStack(alignment: .leading, spacing: 12) {
-            AppSectionHeader(title: "训练区间", icon: "figure.run", tint: .orange)
+            AppSectionHeader(title: "训练区间", icon: "figure.run", tint: AppPalette.orange)
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("\(Int(total.rounded()))")
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .font(.system(size: metricValueSize, weight: .bold, design: .rounded))
                     .monospacedDigit()
                 Text("训练分钟")
                     .font(.caption)

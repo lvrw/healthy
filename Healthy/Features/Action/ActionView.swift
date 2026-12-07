@@ -18,6 +18,8 @@ struct ActionView: View {
     var showsNavigationTitle: Bool = true
     /// 全局数据同步入口：顶部下拉刷新时重新拉取 HealthKit 数据并重算评分。
     @Environment(AppModel.self) private var appModel
+    /// 监听前台 / 后台切换：跨天后把停在「旧今天」的选中日期拉回真正的新今天。
+    @Environment(\.scenePhase) private var scenePhase
     /// 实时摄入合计回写老打卡 syncID 时需要用到 modelContext。
     @Environment(\.modelContext) private var context
 
@@ -26,7 +28,7 @@ struct ActionView: View {
     /// 描述符写成静态常量，保证实例稳定，避免 SwiftUI 重建视图时被当成新查询重新取数。
     @Query(ActionQuery.actionWindowMetrics) private var metrics: [DailyMetrics]
     @Query(ActionQuery.actionWindowScores) private var scores: [DailyScore]
-    @Query private var checkIns: [ActionCheckIn]
+    @Query(ActionQuery.actionWindowCheckIns) private var checkIns: [ActionCheckIn]
     /// 选中日期的感受记录，以及健康 App 同步来的心理状态。
     @Query private var moodEntries: [MoodEntry]
     /// 智能建议优先展示该日已缓存的 AI 简报；没有缓存时回退到本机确定性文案。
@@ -34,6 +36,9 @@ struct ActionView: View {
 
     /// 当前选中日期；默认今天，点周历或日历后切换，页面所有卡片跟着换数。
     @State private var selectedDate: Date = DayKey.startOfDay(.now)
+    /// 上一次认定的「今天」key：App 挂起过夜回前台时用来判断跨天。
+    /// 用户看过昨天 / 历史日期则保持不动，只有停在旧「今天」上才自动跳到新今天。
+    @State private var lastKnownTodayKey = DayKey.key(for: DayKey.startOfDay(.now))
     /// 日历选择器 sheet 的显隐。
     @State private var showsDatePicker = false
     /// 数据不全标记面板的显隐；标记目标为当前选中日期（可为历史日期）。
@@ -207,11 +212,10 @@ struct ActionView: View {
     // MARK: - 饮食 / 饮水 / 咖啡因 概览卡
 
     /// 三张卡与睡眠 / 健身卡同款：深色卡 + 标题行 + 三列指标 + 右侧进度环。
+    /// 图标 / 进度环用原色；指标 label 一律走 AppPalette.*Text（S2：亮色直接当
+    /// 11pt 文字前景只有 1.7–3.4:1，全不达标）。
     private static let dietGreen = Color(red: 0.522, green: 0.851, blue: 0.306)
     private static let dietOrange = Color(red: 1.0, green: 0.416, blue: 0.302)
-    private static let dietSky = Color(red: 0.337, green: 0.780, blue: 0.910)
-    private static let teaBrown = Color(red: 0.741, green: 0.549, blue: 0.396)
-    private static let mutedLabel = Color(red: 0.624, green: 0.663, blue: 0.643)
 
     private var dietVitalsCard: some View {
         let energy = selectedDietEnergyKcal
@@ -223,9 +227,9 @@ struct ActionView: View {
             iconColor: Self.dietGreen,
             linkTitle: score.map { "饮食评分 \(Int($0.rounded())) 分" },
             metrics: [
-                .init(label: "摄入", labelColor: Self.dietGreen,
+                .init(label: "摄入", labelColor: AppPalette.greenText,
                       value: energy.map { "\(Int($0.rounded())) 千卡" } ?? "—"),
-                .init(label: "今日目标", labelColor: Self.dietSky,
+                .init(label: "今日目标", labelColor: AppPalette.skyText,
                       value: "\(Int(threshold.rounded())) 千卡"),
             ],
             indicator: .rings(
@@ -233,7 +237,7 @@ struct ActionView: View {
                 progresses: [energy.map { min(1, max(0, $0 / threshold)) } ?? 0]
             )
         ) {
-            detailRoute = .diet
+            detailRoute = .diet(date: selectedDate)
         }
     }
 
@@ -243,20 +247,20 @@ struct ActionView: View {
         return ActionVitalsCard(
             title: "饮水",
             icon: "drop.fill",
-            iconColor: AppPalette.sky,
+            iconColor: AppPalette.water,
             linkTitle: nil,
             metrics: [
-                .init(label: "已喝", labelColor: AppPalette.sky,
+                .init(label: "已喝", labelColor: AppPalette.waterText,
                       value: current.map { "\(Int($0.rounded())) 毫升" } ?? "—"),
-                .init(label: "目标", labelColor: Color(red: 0.482, green: 0.482, blue: 0.969),
+                .init(label: "目标", labelColor: AppPalette.lavText,
                       value: "\(Int(goal.rounded())) 毫升"),
             ],
             indicator: .glass(
                 progress: current.map { min(1, max(0, $0 / goal)) } ?? 0,
-                tint: AppPalette.sky
+                tint: AppPalette.water
             )
         ) {
-            detailRoute = .insight(.water1500)
+            detailRoute = .insight(.water1500, date: selectedDate)
         }
     }
 
@@ -266,20 +270,20 @@ struct ActionView: View {
         return ActionVitalsCard(
             title: "咖啡因",
             icon: "mug.fill",
-            iconColor: Self.teaBrown,
+            iconColor: AppPalette.coffee,
             linkTitle: nil,
             metrics: [
-                .init(label: "摄入", labelColor: Self.teaBrown,
+                .init(label: "摄入", labelColor: AppPalette.coffeeText,
                       value: current.map { "\(Int($0.rounded())) 毫克" } ?? "—"),
-                .init(label: "上限", labelColor: Color(red: 0.482, green: 0.482, blue: 0.969),
+                .init(label: "上限", labelColor: AppPalette.lavText,
                       value: "\(Int(goal.rounded())) 毫克"),
             ],
             indicator: .bean(
                 progress: current.map { min(1, max(0, $0 / goal)) } ?? 0,
-                tint: Self.teaBrown
+                tint: AppPalette.coffee
             )
         ) {
-            detailRoute = .insight(.caffeineModerate)
+            detailRoute = .insight(.caffeineModerate, date: selectedDate)
         }
     }
 
@@ -310,7 +314,7 @@ struct ActionView: View {
                     primary: minutes.map { "\(Int($0.rounded())) / 20 分" } ?? "—",
                     secondary: "目标 20 分",
                     progress: minutes.map { min(1, max(0, $0 / 20)) },
-                    detail: .insight(tile.insightAction)
+                    detail: .insight(tile.insightAction, date: selectedDate)
                 )
             case .mindful:
                 let minutes = snapshot?.mindfulMinutes
@@ -322,7 +326,7 @@ struct ActionView: View {
                     primary: minutes.map { "\(Int($0.rounded())) / 5 分" } ?? "—",
                     secondary: "目标 5 分",
                     progress: minutes.map { min(1, max(0, $0 / 5)) },
-                    detail: .insight(tile.insightAction)
+                    detail: .insight(tile.insightAction, date: selectedDate)
                 )
             case .steps:
                 let steps = snapshot?.steps
@@ -335,7 +339,7 @@ struct ActionView: View {
                     primary: steps.map { "\(Int($0.rounded())) / \(goal)" } ?? "— / \(goal)",
                     secondary: "目标 \(goal) 步",
                     progress: steps.map { min(1, max(0, $0 / stepsGoal)) },
-                    detail: .insight(tile.insightAction)
+                    detail: .insight(tile.insightAction, date: selectedDate)
                 )
             case .noise:
                 return MetricTile(
@@ -346,7 +350,7 @@ struct ActionView: View {
                     primary: NoisePresentation.tileValue(snapshot?.environmentalNoiseDb),
                     secondary: NoisePresentation.tileCaption,
                     progress: nil,
-                    detail: .insight(tile.insightAction)
+                    detail: .insight(tile.insightAction, date: selectedDate)
                 )
             }
         }
@@ -412,12 +416,12 @@ struct ActionView: View {
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(item: $detailRoute) { route in
                 switch route {
-                case .insight(let action):
-                    ActionDetailHost(action: action)
-                case .diet:
-                    DietDetailHost()
-                case .fitness:
-                    FitnessDetailHost()
+                case .insight(let action, let date):
+                    ActionDetailHost(action: action, selectedDate: date)
+                case .diet(let date):
+                    DietDetailHost(selectedDate: date)
+                case .fitness(let date):
+                    FitnessDetailHost(selectedDate: date)
                 }
             }
             .sheet(isPresented: $showsDatePicker) {
@@ -455,6 +459,17 @@ struct ActionView: View {
                 liveIntakeLoaded = false
                 Task { await loadLiveIntakeTotals() }
             }
+            .onChange(of: scenePhase) { _, phase in
+                guard phase == .active else { return }
+                // App 挂起过夜再回前台时视图不重建，selectedDate 会停在昨天的初始值上，
+                // 整页因此一直展示昨天的数据。回前台时先判跨天：如果当前选中的正是
+                // 旧「今天」，自动跳到新今天；用户主动查看的历史日期保持不动。
+                let today = ActionQuery.todayKey
+                let previousToday = lastKnownTodayKey
+                lastKnownTodayKey = today
+                guard today != previousToday, key == previousToday else { return }
+                selectedDate = DayKey.startOfDay(.now)
+            }
         }
     }
 
@@ -465,135 +480,54 @@ struct ActionView: View {
         guard let index = args.firstIndex(of: "-openActionDetail"),
               args.index(after: index) < args.endIndex else { return nil }
         let value = args[args.index(after: index)]
-        if value == "diet" { return .diet }
+        // 调试入口没有上下文日期，行动页初始选中日就是今天，直接用今天兜底。
+        if value == "diet" { return .diet(date: DayKey.startOfDay(.now)) }
         guard let action = InsightAction(rawValue: value) else { return nil }
-        return .insight(action)
+        return .insight(action, date: DayKey.startOfDay(.now))
     }
 
-    /// 把行动页的取值链路打到控制台（仅 `-LogAction` 启动时执行）。
+    /// 把行动页的取值链路打进 App 日志（仅 `-LogAction` 启动时执行）。
+    /// 原先直接 print 到控制台，数值既不可导出也绕过脱敏；改走 appLog.debug 后
+    /// 由日志中心统一管理（导出时默认脱敏健康数值），排查体验不变。
     private func logActionSnapshot() {
         let total = MetricSource.allCases.count
-        print("[ActionPage] 日期=\(key) 今天=\(isToday) 完成度 sources=\(sourceCount)/\(total) percent=\(completenessPercent)%")
-        print("[ActionPage] 阈值 维持热量=\(Int(maintenanceKcal)) 每周减重=\(weeklyLoss) 摄入阈值=\(Int(calorieThreshold)) 步数目标=\(Int(stepsGoal))")
-        print("[ActionPage] 饮食 摄入=\(selectedDietEnergyKcal.map { Int($0.rounded()) } ?? -1) 千卡 阈值=\(Int(calorieThreshold))")
-        print("[ActionPage] 饮水=\(manualForSelectedDay["water"].map { Int($0.rounded()) } ?? -1) / \(Int(waterGoal)) ml")
-        print("[ActionPage] 咖啡因=\(manualForSelectedDay["caffeine"].map { Int($0.rounded()) } ?? -1) / \(Int(caffeineGoal)) mg")
+        appLog(.debug, "ActionPage", "日期=\(key) 今天=\(isToday) 完成度 sources=\(sourceCount)/\(total) percent=\(completenessPercent)%")
+        appLog(.debug, "ActionPage", "阈值 维持热量=\(Int(maintenanceKcal)) 每周减重=\(weeklyLoss) 摄入阈值=\(Int(calorieThreshold)) 步数目标=\(Int(stepsGoal))")
+        appLog(.debug, "ActionPage", "饮食 摄入=\(selectedDietEnergyKcal.map { Int($0.rounded()) } ?? -1) 千卡 阈值=\(Int(calorieThreshold))")
+        appLog(.debug, "ActionPage", "饮水=\(manualForSelectedDay["water"].map { Int($0.rounded()) } ?? -1) / \(Int(waterGoal)) ml")
+        appLog(.debug, "ActionPage", "咖啡因=\(manualForSelectedDay["caffeine"].map { Int($0.rounded()) } ?? -1) / \(Int(caffeineGoal)) mg")
         for item in gridItems {
-            print("[ActionPage] 格子 \(item.title): \(item.primary) | \(item.secondary)")
+            appLog(.debug, "ActionPage", "格子 \(item.title): \(item.primary) | \(item.secondary)")
         }
         // 记录 / 设置入口现在挂在各自详情页顶部，这里把映射打出来便于核对归属。
         for action in InsightAction.allCases {
             let labels = ActionCardSheet.entries(for: action).map(\.label)
             if !labels.isEmpty {
-                print("[ActionDetail] \(action.title) 详情页入口=\(labels)")
+                appLog(.debug, "ActionDetail", "\(action.title) 详情页入口=\(labels)")
             }
         }
-        print("[ActionDetail] 饮食 详情页入口=\([ActionCardSheet.dietRecords, .dietSettings].map(\.label))")
+        appLog(.debug, "ActionDetail", "饮食 详情页入口=\([ActionCardSheet.dietRecords, .dietSettings].map(\.label))")
         // 环境音量：格子与行动详情日历必须读同一条链路（snapshot.environmentalNoiseDb），
         // 这里把两边的取值一起打出来，便于核对「同一天两处数值一致」。
         let tileNoise = NoisePresentation.tileValue(dayMetrics?.snapshot.environmentalNoiseDb)
         let calendarNoise = dayMetrics
             .flatMap { InsightAction.quietUnder55.metricValue($0.snapshot) }
             .map(NoisePresentation.detailValue) ?? "nil"
-        print("[ActionPage] 环境音量 格子=\(tileNoise) 日历同源值=\(calendarNoise)")
-        print("[ActionPage] 顺序 \(gridOrder.map(\.rawValue))")
+        appLog(.debug, "ActionPage", "环境音量 格子=\(tileNoise) 日历同源值=\(calendarNoise)")
+        appLog(.debug, "ActionPage", "顺序 \(gridOrder.map(\.rawValue))")
     }
 
     // MARK: - 日期切换
 
-    /// 选中日期所在周（周一 → 周日，固定以周一为首日）。
-    private var weekDates: [Date] {
-        let calendar = Calendar.current
-        let weekday = calendar.component(.weekday, from: selectedDate)
-        // Gregorian weekday：1=周日、2=周一…7=周六；先回退到本周周一。
-        let offsetToMonday = (weekday + 5) % 7
-        let monday = DayKey.addingDays(-offsetToMonday, to: DayKey.startOfDay(selectedDate))
-        return (0..<7).map { DayKey.addingDays($0, to: monday) }
-    }
-
-    private func weekdayLabel(for date: Date) -> String {
-        if DayKey.key(for: date) == ActionQuery.todayKey { return "今" }
-        let weekday = Calendar.current.component(.weekday, from: date)
-        return ["日", "一", "二", "三", "四", "五", "六"][weekday - 1]
-    }
-
-    /// 日期文案，如「11月14日 周六」。
-    private var dateLabel: String {
-        Self.dateLabelFormatter.string(from: selectedDate)
-    }
-
-    private static let dateLabelFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "M月d日 EEE"
-        return formatter
-    }()
-
-    /// 顶部周历条：点任意一天切换整页数据，右侧日历可跳到近 60 天内的其它日期。
+    /// 顶部周历条（C2：统一组件 WeekDayStrip，视觉与详情页同源）：
+    /// 点任意一天切换整页数据，右侧日历可跳到近 60 天内的其它日期。
     private var dateSwitcher: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 2) {
-                ForEach(weekDates, id: \.self) { date in
-                    let dateKey = DayKey.key(for: date)
-                    let isSelected = dateKey == key
-                    let isTodayCell = dateKey == ActionQuery.todayKey
-                    Button {
-                        selectedDate = date
-                    } label: {
-                        VStack(spacing: 3) {
-                            Text(weekdayLabel(for: date))
-                                .font(.system(size: 11, weight: .medium))
-                            Text("\(Calendar.current.component(.day, from: date))")
-                                .font(.system(size: 14, weight: .semibold))
-                                .monospacedDigit()
-                        }
-                        .foregroundStyle(
-                            isSelected || isTodayCell ? AppPalette.greenDeep : AppPalette.ink3
-                        )
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
-                        .background(
-                            isSelected ? AppPalette.greenSoft : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(Self.dateLabelFormatter.string(from: date))
-                    .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-                }
-                Rectangle()
-                    .fill(AppPalette.line)
-                    .frame(width: 1, height: 22)
-                Button {
-                    showsDatePicker = true
-                } label: {
-                    Image(systemName: "calendar")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(AppPalette.ink2)
-                        .frame(width: 32, height: 32)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("选择日期")
-            }
-            HStack(alignment: .firstTextBaseline) {
-                Text(dateLabel)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(AppPalette.ink2)
-                Spacer(minLength: 0)
-                if !isToday {
-                    Button("回到今天") {
-                        selectedDate = DayKey.startOfDay(.now)
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(AppPalette.greenDeep)
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 4)
-        }
-        .animation(.snappy(duration: 0.2), value: key)
+        WeekDayStrip(
+            selectedDate: $selectedDate,
+            showsDatePicker: $showsDatePicker,
+            tint: AppPalette.greenDeep,
+            showsDateLabel: true
+        )
     }
 
     /// 日历弹层：限制在行动页查询窗口内（近 60 天，不含未来）。
@@ -623,16 +557,12 @@ struct ActionView: View {
     }
 
     /// 选中日期没有指标 / 评分时的提示卡，避免整页都是「—」却不知道原因。
+    /// S4：提示行换成统一的 CardEmptyHint（44pt 档），与趋势页卡级空态同一表达。
     private var emptyDayNotice: some View {
-        HStack(spacing: 10) {
-            Image(systemName: isFuture ? "calendar.badge.clock" : "tray")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(AppPalette.ink3)
-            Text(isFuture ? "这天还没到，暂无数据。" : "这天还没有健康数据，可能有手表未佩戴或尚未同步。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 0)
-        }
+        CardEmptyHint(
+            icon: isFuture ? "calendar.badge.clock" : "tray",
+            text: isFuture ? "这天还没到，暂无数据。" : "这天还没有健康数据，可能有手表未佩戴或尚未同步。"
+        )
         .appCard(padding: 14, background: AppPalette.actionCard)
     }
 
@@ -674,23 +604,26 @@ struct ActionView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "sparkles")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(AppType.small.weight(.semibold))
                     .foregroundStyle(AppPalette.greenDeep)
                 Text("智能建议")
                     .font(.headline)
                 Spacer(minLength: 0)
+                // AI 未配置时置灰并改文案，避免用户点进去问了第一句才报「请填写 API Key」。
+                // 复用 ChatService 现有的配置检测，不新增也不改它的对外契约。
                 NavigationLink {
                     ChatView(dayKey: key)
                 } label: {
                     HStack(spacing: 2) {
-                        Text("问问AI")
+                        Text(ChatService.isConfigured() ? "问问AI" : "需先配置 AI")
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(AppType.tiny.weight(.semibold))
                     }
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(AppPalette.greenDeep)
+                    .foregroundStyle(ChatService.isConfigured() ? AppPalette.greenDeep : .secondary)
                 }
                 .buttonStyle(.plain)
+                .disabled(!ChatService.isConfigured())
             }
             Text(suggestionText)
                 .font(.footnote)
@@ -737,7 +670,7 @@ struct ActionView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "face.smiling")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(AppType.small.weight(.semibold))
                     .foregroundStyle(AppPalette.greenDeep)
                 Text("感受记录")
                     .font(.headline)
@@ -748,7 +681,7 @@ struct ActionView: View {
                     HStack(spacing: 2) {
                         Text("新增")
                         Image(systemName: "plus")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(AppType.tiny.weight(.semibold))
                     }
                     .font(.caption.weight(.medium))
                     .foregroundStyle(AppPalette.greenDeep)
@@ -794,17 +727,17 @@ struct ActionView: View {
                         .trim(from: 0, to: ringFraction)
                         .stroke(AppPalette.green, style: StrokeStyle(lineWidth: 9, lineCap: .round))
                         .rotationEffect(.degrees(-90))
-                    VStack(spacing: 1) {
-                        Text(scoreInt.map(String.init) ?? "—")
-                            .font(.system(size: 26, weight: .bold, design: .rounded))
-                            .foregroundStyle(.primary)
-                        Text("状态分")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
+                    // P1：数值抽进子视图，父视图的封顶才作用于它的 @ScaledMetric。
+                    ActionStateRingValue(text: scoreInt.map(String.init) ?? "—")
                 }
+                // A0：同 ScoreRing —— minWidth/minHeight 无上限，同一行的余量会把这个可伸缩方形撑大。
+                // 改回显式宽高钉死 88，恢复 9pt 线宽的原比例（腾出的宽度归右侧文字列）。
                 .frame(width: 88, height: 88)
+                // A1：封顶档 accessibility1 → xxxLarge（33.1pt 装进 70pt 环内，不再靠
+                // minimumScaleFactor 硬撑）。A2：封顶只包「环 + 数值 + 状态分」这个视觉单元。
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                 VStack(alignment: .leading, spacing: 6) {
+                    // A2：overviewHeadline 是一段话，不在数值单元里，出笼自由放大。
                     Text(overviewHeadline(readiness: readiness))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -832,10 +765,14 @@ struct ActionView: View {
                         }
                         overviewStat("压力", stress.map { "\(Int($0.rounded()))" } ?? "—")
                     }
+                    // A2：两列都是「数值 + 它的属性词」，同属一个视觉单元，一起封顶。
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    // A2：「已跳过：心率、血氧」是一段话，出笼。
                     if !skippedSources.isEmpty {
                         Text("已跳过：" + skippedSources.map(\.displayText).joined(separator: "、"))
                             .font(.caption2)
-                            .foregroundStyle(.orange)
+                            // T3：警示类行内文字统一走 orangeText（P1-10 文字专用档），不再用系统橙。
+                            .foregroundStyle(AppPalette.orangeText)
                             .lineLimit(2)
                     }
                 }
@@ -887,22 +824,22 @@ struct ActionView: View {
         return ActionVitalsCard(
             title: "睡眠",
             icon: "bed.double.fill",
-            iconColor: Color(red: 0.482, green: 0.420, blue: 1.0),
+            iconColor: AppPalette.sleep,
             linkTitle: "看睡眠报告",
             metrics: [
-                .init(label: "时长", labelColor: Color(red: 0.482, green: 0.482, blue: 0.969),
+                .init(label: "时长", labelColor: AppPalette.sleepText,
                       value: hours.map(Self.sleepDurationText) ?? "—"),
-                .init(label: "质量", labelColor: Color(red: 0.306, green: 0.616, blue: 1.0),
+                .init(label: "质量", labelColor: AppPalette.blueText,
                       value: Self.sleepQualityText(efficiency)),
-                .init(label: "平均心率", labelColor: Color(red: 0.624, green: 0.663, blue: 0.643),
+                .init(label: "平均心率", labelColor: AppPalette.ink2,
                       value: dayMetrics?.sleepAvgHR.map { "\(Int($0.rounded())) 次/分" } ?? "—"),
             ],
             indicator: .rings(
-                colors: [Color(red: 0.482, green: 0.420, blue: 1.0)],
+                colors: [AppPalette.sleep],
                 progresses: [hours.map { $0 / ActionGoal.sleepTargetHours } ?? 0]
             )
         ) {
-            detailRoute = .insight(.sleep7h)
+            detailRoute = .insight(.sleep7h, date: selectedDate)
         }
     }
 
@@ -919,19 +856,19 @@ struct ActionView: View {
         // 主值只放当前值，目标值走 detail 小字，避免长字符串把主值压缩变小。
         let activeMetric = ActionVitalsCard.Metric(
             label: "活动",
-            labelColor: Color(red: 1.0, green: 0.416, blue: 0.302),
+            labelColor: AppPalette.orangeText,
             value: active.map { "\(Int($0.rounded()))" } ?? "—",
             detail: active == nil ? nil : "/ \(Int(activeGoal)) 卡"
         )
         let exerciseMetric = ActionVitalsCard.Metric(
             label: "锻炼",
-            labelColor: Color(red: 0.522, green: 0.851, blue: 0.306),
+            labelColor: AppPalette.greenText,
             value: exercise.map { "\(Int($0.rounded()))" } ?? "—",
             detail: exercise == nil ? nil : "/ \(Int(exerciseGoal)) 分"
         )
         let standMetric = ActionVitalsCard.Metric(
             label: "站立",
-            labelColor: Color(red: 0.337, green: 0.780, blue: 0.910),
+            labelColor: AppPalette.skyText,
             value: standHours.map { "\(Int($0.rounded()))" } ?? "—",
             detail: standHours == nil ? nil : "/ \(Int(standGoal)) 小时"
         )
@@ -954,7 +891,7 @@ struct ActionView: View {
                 ]
             )
         ) {
-            detailRoute = .fitness
+            detailRoute = .fitness(date: selectedDate)
         }
     }
 
@@ -1083,7 +1020,7 @@ struct ActionView: View {
                 .foregroundStyle(.secondary)
         }
         .frame(width: 110, height: 110)
-        .background(AppPalette.actionCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(AppPalette.actionCard, in: RoundedRectangle(cornerRadius: AppTheme.radius20, style: .continuous))
         .shadow(color: .black.opacity(0.18), radius: 16, y: 10)
     }
 
@@ -1138,19 +1075,21 @@ private struct ActionVitalsCard: View {
             VStack(alignment: .leading, spacing: 15) {
                 HStack(spacing: 5) {
                     Image(systemName: icon)
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(AppType.tiny.weight(.semibold))
                         .foregroundStyle(iconColor)
+                    // T2：五张主卡标题与同屏 overview/suggestion/mood 卡头（.headline 17pt）同级，
+                    // 统一取 AppType.cardTitle，消除「13pt 卡标题 vs 17pt 节标题」同屏双字号。
                     Text(title)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(AppType.cardTitle)
                         .foregroundStyle(titleColor)
                     Spacer(minLength: 6)
                     HStack(spacing: 3) {
                         if let linkTitle {
                             Text(linkTitle)
-                                .font(.system(size: 11, weight: .regular))
+                                .font(AppType.tiny)
                         }
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(AppType.tiny.weight(.semibold))
                     }
                     .foregroundStyle(linkColor)
                 }
@@ -1160,19 +1099,19 @@ private struct ActionVitalsCard: View {
                         ForEach(metrics.indices, id: \.self) { index in
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(metrics[index].label)
-                                    .font(.system(size: 11, weight: .semibold))
+                                    .font(AppType.tiny.weight(.semibold))
                                     .foregroundStyle(metrics[index].labelColor)
                                 // 主值与其他卡片同字号；目标值等次级信息用 11pt 灰字跟在基线上。
                                 HStack(alignment: .firstTextBaseline, spacing: 3) {
                                     Text(metrics[index].value)
-                                        .font(.system(size: 17, weight: .semibold, design: .rounded))
+                                        .font(AppType.rounded(.headline, weight: .semibold))
                                         .monospacedDigit()
                                         .foregroundStyle(valueColor)
                                         .lineLimit(1)
-                                        .minimumScaleFactor(0.6)
+                                        .minimumScaleFactor(0.8)
                                     if let detail = metrics[index].detail {
                                         Text(detail)
-                                            .font(.system(size: 11, weight: .medium))
+                                            .font(AppType.tiny.weight(.medium))
                                             .monospacedDigit()
                                             .foregroundStyle(linkColor)
                                             .lineLimit(1)
@@ -1181,7 +1120,7 @@ private struct ActionVitalsCard: View {
                                 }
                             }
                             .frame(
-                                width: index < metrics.count - 1 ? (metrics.count == 2 ? 96 : 86) : nil,
+                                minWidth: index < metrics.count - 1 ? (metrics.count == 2 ? 96 : 86) : nil,
                                 alignment: .leading
                             )
                         }
@@ -1194,7 +1133,7 @@ private struct ActionVitalsCard: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 15)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(cardBackground, in: RoundedRectangle(cornerRadius: AppTheme.radius20, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1322,33 +1261,37 @@ private struct GridDropDelegate: DropDelegate {
 /// 不会被当成新查询而重新取数（此前把描述符建在 `init` 里，导致每次 body 都重新取全表，越改越卡）。
 enum ActionQuery {
     /// 当天 key。周历里的「今天」高亮与详情页的今日口径都以此为准。
-    static let todayKey = DayKey.key(for: DayKey.startOfDay(.now))
+    /// 必须每次访问都取当前日期：App 后台挂起过夜再回前台时进程不重启，
+    /// 若缓存成 static let 会一直停在启动那天，「今」高亮与 isToday 都会指错天。
+    static var todayKey: String { DayKey.key(for: DayKey.startOfDay(.now)) }
 
     /// 行动页窗口：近 60 天（不含未来），按 dayKey 倒序。
     /// 页面按 `selectedDate` 从窗口里挑当天这一行，窗口内其它行只做身体成分 / 热量均值参考，
     /// 不解析 snapshot，因此不会像「逐日构建详情数据」那样付出 60 次 JSON 解码成本。
+    /// 只设下界不设上界：描述符是 static let，上界若写成「今天的 key」会在跨天后
+    /// 把新同步的今天那行挡在查询外（行动页整页显示昨天 / 空数据）；未来日期本就不会落库。
     static let actionWindowMetrics: FetchDescriptor<DailyMetrics> = {
         let cutoff = DayKey.key(for: DayKey.addingDays(-59, to: DayKey.startOfDay(.now)))
-        let end = todayKey
         return FetchDescriptor<DailyMetrics>(
-            predicate: #Predicate { $0.dayKey >= cutoff && $0.dayKey <= end },
+            predicate: #Predicate { $0.dayKey >= cutoff },
             sortBy: [SortDescriptor(\DailyMetrics.dayKey, order: .reverse)]
         )
     }()
 
     static let actionWindowScores: FetchDescriptor<DailyScore> = {
         let cutoff = DayKey.key(for: DayKey.addingDays(-59, to: DayKey.startOfDay(.now)))
-        let end = todayKey
         return FetchDescriptor<DailyScore>(
-            predicate: #Predicate { $0.dayKey >= cutoff && $0.dayKey <= end },
+            predicate: #Predicate { $0.dayKey >= cutoff },
             sortBy: [SortDescriptor(\DailyScore.dayKey, order: .reverse)]
         )
     }()
 
-    static let todayScores: FetchDescriptor<DailyScore> = {
+    /// 仅冷启动重算等场景用的「今天」评分查询；描述符在首次访问时定型，跨天后由
+    /// 调用方重新构造（当前仓库内暂无调用点，保留以维持 API 兼容）。
+    static var todayScores: FetchDescriptor<DailyScore> {
         let key = todayKey
         return FetchDescriptor<DailyScore>(predicate: #Predicate { $0.dayKey == key })
-    }()
+    }
 
     /// 详情页窗口：含今天在内的近 60 天，按 dayKey 升序便于直接算趋势。
     static let recentMetrics: FetchDescriptor<DailyMetrics> = {
@@ -1362,6 +1305,16 @@ enum ActionQuery {
     static let recentScores: FetchDescriptor<DailyScore> = {
         let cutoff = DayKey.key(for: DayKey.addingDays(-59, to: DayKey.startOfDay(.now)))
         return FetchDescriptor<DailyScore>(predicate: #Predicate { $0.dayKey >= cutoff })
+    }()
+
+    /// 打卡窗口：近 60 天，与指标 / 评分窗口对齐。
+    /// 打卡表里有食物照片 blob（实测 46 条约 14.7MB），全表 @Query 会让行动页也把这些照片读进来；
+    /// 页面只按天聚合水 / 咖啡因与餐次，60 天之外的行本来也不会被展示。
+    static let actionWindowCheckIns: FetchDescriptor<ActionCheckIn> = {
+        let cutoff = DayKey.key(for: DayKey.addingDays(-59, to: DayKey.startOfDay(.now)))
+        return FetchDescriptor<ActionCheckIn>(
+            predicate: #Predicate { $0.dayKey >= cutoff }
+        )
     }()
 
     /// 饮食详情窗口：近 60 天、按 dayKey 倒序（今天在前）。
@@ -1383,10 +1336,12 @@ enum ActionQuery {
 /// 现在历史数据由详情页自己查（窗口 60 天）、在 `task` 里按需计算：进入行动页时零成本。
 private struct ActionDetailHost: View {
     let action: InsightAction
+    /// 行动页当前选中日期：作为详情页日期条的初始值，详情内仍可再切换。
+    let selectedDate: Date
     /// 近 60 天的历史只在点进卡片后才会取，行动页的查询因此可以收窄到「今天」。
     @Query(ActionQuery.recentMetrics) private var metrics: [DailyMetrics]
     @Query(ActionQuery.recentScores) private var scores: [DailyScore]
-    @Query private var checkIns: [ActionCheckIn]
+    @Query(ActionQuery.actionWindowCheckIns) private var checkIns: [ActionCheckIn]
     /// 实时合计需要用 modelContext 补齐老打卡 syncID。
     @Environment(\.modelContext) private var context
 
@@ -1411,7 +1366,8 @@ private struct ActionDetailHost: View {
                     action: action,
                     days: days,
                     entries: ActionCardSheet.entries(for: action),
-                    sleepMetrics: action == .sleep7h ? metrics : nil
+                    sleepMetrics: action == .sleep7h ? metrics : nil,
+                    selectedDate: selectedDate
                 )
             } else {
                 // 计算只有几十毫秒，用与详情页相同的底色兜住这一帧，避免白闪。
@@ -1488,16 +1444,18 @@ private struct ActionDetailHost: View {
 }
 
 /// 行动页卡片的详情路由：饮食走营养指标详情，健身走健身环详情，其余走既有行动分析详情。
+/// 携带行动页当前选中日期：详情页的日期条用它作初始值，
+/// 保证「切到昨天再进详情」看到的是昨天的数据而不是被重置回今天。
 private enum ActionDetailRoute: Hashable, Identifiable {
-    case insight(InsightAction)
-    case diet
-    case fitness
+    case insight(InsightAction, date: Date)
+    case diet(date: Date)
+    case fitness(date: Date)
 
     var id: String {
         switch self {
-        case .insight(let action): return action.rawValue
-        case .diet: return "diet"
-        case .fitness: return "fitness"
+        case .insight(let action, let date): return "\(action.rawValue)-\(DayKey.key(for: date))"
+        case .diet(let date): return "diet-\(DayKey.key(for: date))"
+        case .fitness(let date): return "fitness-\(DayKey.key(for: date))"
         }
     }
 }
@@ -1506,13 +1464,19 @@ private enum ActionDetailRoute: Hashable, Identifiable {
 /// 页面按健康 App 健身页口径展示活动 / 锻炼 / 站立三个环，日期条可切历史。
 private struct FitnessDetailHost: View {
     @Query(ActionQuery.recentMetricsDescending) private var metrics: [DailyMetrics]
-    @State private var selectedDate = DayKey.startOfDay(.now)
+    /// 行动页当前选中日期：日期条以此为初始值，避免切到昨天进详情仍显示今天。
+    @State private var selectedDate: Date
+
+    init(selectedDate: Date) {
+        _selectedDate = State(initialValue: DayKey.startOfDay(selectedDate))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            ActionDayStrip(
+            WeekDayStrip(
                 selectedDate: $selectedDate,
-                tint: Color(red: 1.0, green: 0.231, blue: 0.361)
+                tint: Color(red: 1.0, green: 0.231, blue: 0.361),
+                showsWeekArrows: true
             )
             .padding(.horizontal, 16)
             .padding(.top, 6)
@@ -1536,12 +1500,17 @@ private struct DietDetailHost: View {
     @Query(ActionQuery.recentScores) private var scores: [DailyScore]
     /// 每日摄入阈值与行动页饮食卡共用同一套 @AppStorage 配置。
     @AppStorage(ActionGoal.weeklyWeightLossDefaultsKey) private var weeklyLoss = ActionGoal.defaultWeeklyWeightLossKg
-    /// 详情页顶部日期切换条选中的日期，所有明细都跟随该日期。
-    @State private var selectedDate = DayKey.startOfDay(.now)
+    /// 详情页顶部日期切换条选中的日期，所有明细都跟随该日期；
+    /// 初始值由行动页当前选中日期注入，避免切到昨天进详情仍显示今天。
+    @State private var selectedDate: Date
+
+    init(selectedDate: Date) {
+        _selectedDate = State(initialValue: DayKey.startOfDay(selectedDate))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            ActionDayStrip(selectedDate: $selectedDate, tint: AppPalette.greenDeep)
+            WeekDayStrip(selectedDate: $selectedDate, tint: AppPalette.greenDeep, showsWeekArrows: true)
                 .padding(.horizontal, 16)
                 .padding(.top, 6)
                 .padding(.bottom, 2)
@@ -1637,6 +1606,30 @@ private struct DietDetailHost: View {
               let components = try? JSONDecoder().decode(ReadinessComponents.self, from: data)
         else { return nil }
         return components.nutrition
+    }
+}
+
+/// P1：`@ScaledMetric` 读的是自己被施加位置的环境，所以必须由**父视图**把封顶施加到它身上；
+/// 写在同一个 body 里的 `.dynamicTypeSize` 对它无效（实测封顶内外渲染高度一致）。
+/// 抽成子视图后，26pt 在 AX1 下会真落到 30.7pt，而不是 36.7pt。
+private struct ActionStateRingValue: View {
+    let text: String
+
+    @ScaledMetric(relativeTo: .title2) private var stateRingSize: CGFloat = 26
+
+    var body: some View {
+        VStack(spacing: 1) {
+            Text(text)
+                .font(.system(size: stateRingSize, weight: .bold, design: .rounded))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            Text("状态分")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
     }
 }
 

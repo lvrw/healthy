@@ -13,9 +13,14 @@ enum ActionSection: String, CaseIterable, Sendable {
     }
 }
 
-/// 原型 .page-head 标题式子页签：选中项 27px 加粗深色，未选中 24px 灰色，右侧绿色 ✦。
+/// 原型 .page-head 标题式子页签：选中项加粗深色，未选中灰色，右侧绿色 sparkle 图标。
+/// 选中态只靠字重 + 色深表达，不用字号差——双基准 @ScaledMetric 在辅助字号下会让
+/// 两个 tab 的宽度抖动（切换时整行重排），且 24～27 的 3pt 差值在放大后并不构成层级。
 struct ActionInsightHeader: View {
     @Binding var selection: ActionSection
+
+    /// 单一基值 27：与原先选中态完全一致，默认字号视觉零变化。
+    @ScaledMetric(relativeTo: .title) private var tabSize: CGFloat = 27
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -25,15 +30,18 @@ struct ActionInsightHeader: View {
                     selection = section
                 } label: {
                     Text(section.title)
-                        .font(.system(size: isActive ? 27 : 24, weight: isActive ? .bold : .semibold))
-                        .foregroundStyle(isActive ? AppPalette.ink : Color(red: 0.659, green: 0.686, blue: 0.671))
+                        .font(.system(size: tabSize,
+                                      weight: isActive ? .bold : .semibold))
+                        .foregroundStyle(isActive ? AppPalette.ink : AppPalette.ink3)
+                        .lineLimit(1)
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(isActive ? [.isSelected] : [])
             }
-            Text("✦")
-                .font(.system(size: 16, weight: .bold))
+            Image(systemName: "sparkle")
+                .font(AppType.callout.weight(.bold))
                 .foregroundStyle(AppPalette.greenDeep)
+                .accessibilityHidden(true)
             Spacer()
         }
         .padding(.horizontal, 20)

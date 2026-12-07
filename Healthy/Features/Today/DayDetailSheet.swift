@@ -154,7 +154,7 @@ struct DayDetailSheet: View {
 
     private var hrvBaselineCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            AppSectionHeader(title: "HRV 与 28 天基线", icon: "waveform.path.ecg", tint: .pink)
+            AppSectionHeader(title: "HRV 与 28 天基线", icon: "waveform.path.ecg", tint: AppPalette.pink)
             HRVBaselineChart(metrics: metrics, baseline: intradaySummary.baselineHRVms)
             Text("折线为每日平均 SDNN；虚线为过去 28 天基线（对数均值还原）。")
                 .font(.caption2)
@@ -165,7 +165,7 @@ struct DayDetailSheet: View {
 
     private var todayHeartRateCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            AppSectionHeader(title: "今日心率", icon: "heart.fill", tint: .orange)
+            AppSectionHeader(title: "今日心率", icon: "heart.fill", tint: AppPalette.orange)
             RestingHRIntradayChart(
                 buckets: intradaySummary.buckets,
                 sleepWindow: intradaySummary.sleepWindow,
@@ -177,7 +177,7 @@ struct DayDetailSheet: View {
 
     private var stressSummaryCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            AppSectionHeader(title: "压力总结", icon: "text.alignleft", tint: .blue)
+            AppSectionHeader(title: "压力总结", icon: "text.alignleft", tint: AppPalette.sky)
             Text(stressSummaryText)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
@@ -187,7 +187,7 @@ struct DayDetailSheet: View {
 
     private var faqCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            AppSectionHeader(title: "常见问题", icon: "questionmark.circle", tint: .teal)
+            AppSectionHeader(title: "常见问题", icon: "questionmark.circle", tint: AppPalette.teal)
             FAQListView(topics: mode == .hrv ? [.hrv, .baseline] : [.stress, .baseline])
         }
         .appCard()
@@ -248,14 +248,14 @@ private struct HRVBaselineChart: View {
                         x: .value("日期", point.date),
                         y: .value("HRV", point.value)
                     )
-                    .foregroundStyle(.pink.opacity(0.5))
+                    .foregroundStyle(AppPalette.pink.opacity(0.5))
                     .lineStyle(StrokeStyle(lineWidth: 2))
                     .interpolationMethod(.catmullRom)
                     PointMark(
                         x: .value("日期", point.date),
                         y: .value("HRV", point.value)
                     )
-                    .foregroundStyle(.pink)
+                    .foregroundStyle(AppPalette.pink)
                     .symbolSize(selectedPoint?.date == point.date ? 90 : 30)
                 }
                 if let baseline {
@@ -265,7 +265,7 @@ private struct HRVBaselineChart: View {
                 }
                 if let selectedPoint {
                     RuleMark(x: .value("选中", selectedPoint.date))
-                        .foregroundStyle(.pink.opacity(0.3))
+                        .foregroundStyle(AppPalette.pink.opacity(0.3))
                         .lineStyle(StrokeStyle(lineWidth: 1))
                 }
             }

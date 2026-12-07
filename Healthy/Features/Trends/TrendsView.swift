@@ -62,7 +62,7 @@ struct TrendsView: View {
                         ContentUnavailableView(
                             "暂无趋势数据",
                             systemImage: "chart.xyaxis.line",
-                            description: Text("同步 HealthKit 或载入示例数据后展示趋势。")
+                            description: Text("到「设置 → 数据管理」载入示例数据，或下拉同步 HealthKit 后展示趋势。")
                         )
                         .padding(.top, 60)
                     } else {
@@ -108,7 +108,8 @@ struct TrendsView: View {
         }
     }
 
-    /// 原型周/月/年分段下方的日期范围条（上一周期按钮到边界时禁用）。
+    /// 周/月/年分段下方的日期范围条。范围固定截止到今天、无法翻页，
+    /// 因此不再放「上一周期」的禁用占位按钮与不可点的下拉箭头，只展示真实区间，避免错误可供性。
     private var dateRangeBar: some View {
         let calendar = Calendar.current
         let start = cutoff
@@ -116,23 +117,13 @@ struct TrendsView: View {
         let startText = "\(calendar.component(.month, from: start))月\(calendar.component(.day, from: start))日"
         let endText = "\(calendar.component(.month, from: end))月\(calendar.component(.day, from: end))日"
         return HStack(spacing: 10) {
-            Button {
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 14, weight: .semibold))
-            }
-            .disabled(true)
-            .accessibilityLabel("上一周期（已到边界）")
             Text("\(startText) - \(endText)")
                 .font(AppType.small.weight(.semibold))
-                .foregroundStyle(AppPalette.greenDeep)
-            Image(systemName: "chevron.down")
-                .font(.system(size: 12))
                 .foregroundStyle(AppPalette.greenDeep)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 11)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: AppTheme.radius12, style: .continuous))
     }
 
     /// 原型「如何理解压力趋势？」横幅：整块可点开解读，右侧按钮仅用于关闭。
@@ -162,14 +153,14 @@ struct TrendsView: View {
                 withAnimation { showPromo = false }
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(AppType.caption.weight(.semibold))
                     .foregroundStyle(AppPalette.ink3)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("关闭提示")
         }
         .padding(16)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: AppTheme.radius20, style: .continuous))
     }
 
     private var scoreChart: some View {
@@ -182,7 +173,7 @@ struct TrendsView: View {
                     score.stress.map { (score.date, $0) }
                 }
                 if readinessPoints.isEmpty && stressPoints.isEmpty {
-                    emptyHint
+                    emptyHint("chart.line.uptrend.xyaxis")
                 } else {
                     Chart {
                         ForEach(TrendAggregates.monthlyAverages(points: readinessPoints, calendar: .current)) { bucket in
@@ -190,7 +181,7 @@ struct TrendsView: View {
                                 x: .value("月份", bucket.monthStart, unit: .month),
                                 y: .value("状态均值", bucket.average)
                             )
-                            .foregroundStyle(Color.green.opacity(0.75))
+                            .foregroundStyle(AppPalette.green.opacity(0.75))
                             .position(by: .value("指标", "身体状态"))
                         }
                         ForEach(TrendAggregates.monthlyAverages(points: stressPoints, calendar: .current)) { bucket in
@@ -198,11 +189,11 @@ struct TrendsView: View {
                                 x: .value("月份", bucket.monthStart, unit: .month),
                                 y: .value("压力均值", bucket.average)
                             )
-                            .foregroundStyle(Color.orange.opacity(0.75))
+                            .foregroundStyle(AppPalette.orange.opacity(0.75))
                             .position(by: .value("指标", "压力"))
                         }
                     }
-                    .chartForegroundStyleScale(["身体状态": Color.green, "压力": Color.orange])
+                    .chartForegroundStyleScale(["身体状态": AppPalette.green, "压力": AppPalette.orange])
                     .chartYScale(domain: 0...100)
                     .chartXAxis {
                         AxisMarks(values: .stride(by: .month)) { _ in
@@ -236,11 +227,11 @@ struct TrendsView: View {
                         }
                     }
                 }
-                .chartForegroundStyleScale(["身体状态": Color.green, "压力": Color.orange])
+                .chartForegroundStyleScale(["身体状态": AppPalette.green, "压力": AppPalette.orange])
                 .chartYScale(domain: 0...100)
                 .frame(height: 200)
             } else {
-                emptyHint
+                emptyHint("chart.line.uptrend.xyaxis")
             }
         }
     }
@@ -256,7 +247,7 @@ struct TrendsView: View {
         card("每日压力等级") {
             let days = stressDays
             if days.isEmpty {
-                emptyHint
+                emptyHint("chart.bar.fill")
             } else {
                 Chart(days, id: \.date) { day in
                     BarMark(
@@ -340,7 +331,7 @@ struct TrendsView: View {
                 config: ScoringConfig()
             )
             if stressDays.isEmpty {
-                emptyHint
+                emptyHint("chart.pie.fill")
             } else {
                 GeometryReader { geometry in
                     HStack(spacing: 2) {
@@ -387,7 +378,7 @@ struct TrendsView: View {
                 uniquingKeysWith: { first, _ in first }
             )
             if rows.isEmpty {
-                emptyHint
+                emptyHint("list.bullet")
             } else {
                 ForEach(Array(rows)) { score in
                     if let metric = metricsByKey[score.dayKey] {
@@ -413,7 +404,8 @@ struct TrendsView: View {
             if let readiness = score.readiness {
                 Text("\(Int(readiness.rounded()))")
                     .font(.caption.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(.green)
+                    // S5：与首页 H3 状态语义色同源，消除同一行「系统绿 + AppPalette 绿」并存。
+                    .foregroundStyle(AppPalette.green)
             }
             if let stress = score.stress {
                 let level = StressEngine.level(for: stress, config: ScoringConfig())
@@ -475,7 +467,7 @@ struct TrendsView: View {
                             x: .value("日期", metric.date, unit: .day),
                             y: .value("HRV", hrv)
                         )
-                        .foregroundStyle(.pink)
+                        .foregroundStyle(AppPalette.pink)
                         .interpolationMethod(.catmullRom)
                     }
                 }
@@ -484,10 +476,10 @@ struct TrendsView: View {
                     points: rangedMetrics.compactMap { metric in
                         metric.hrvSDNN.map { (metric.date, $0) }
                     },
-                    color: .pink
+                    color: AppPalette.pink
                 )
             } else {
-                emptyHint
+                emptyHint("waveform.path.ecg")
             }
         }
     }
@@ -501,7 +493,7 @@ struct TrendsView: View {
                             x: .value("日期", metric.date, unit: .day),
                             y: .value("静息心率", restingHR)
                         )
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(AppPalette.sky)
                         .interpolationMethod(.catmullRom)
                     }
                 }
@@ -510,10 +502,10 @@ struct TrendsView: View {
                     points: rangedMetrics.compactMap { metric in
                         metric.restingHR.map { (metric.date, $0) }
                     },
-                    color: .blue
+                    color: AppPalette.sky
                 )
             } else {
-                emptyHint
+                emptyHint("heart")
             }
         }
     }
@@ -529,14 +521,15 @@ struct TrendsView: View {
                     )
                     .foregroundStyle(by: .value("分期", segment.kind))
                 }
+                // S3：分期色沿用 HypnogramChart.color 唯一色源，不再自写 indigo/purple/teal。
                 .chartForegroundStyleScale([
-                    "深睡": Color.indigo,
-                    "REM": Color.purple,
-                    "核心": Color.teal,
+                    "深睡": HypnogramChart.color(.deep),
+                    "REM": HypnogramChart.color(.rem),
+                    "核心": HypnogramChart.color(.core),
                 ])
                 .frame(height: 180)
             } else {
-                emptyHint
+                emptyHint("bed.double")
             }
         }
     }
@@ -565,10 +558,10 @@ struct TrendsView: View {
                             }
                         }
                     }
-                    .chartForegroundStyleScale(["收缩压": Color.red, "舒张压": Color.blue])
+                    .chartForegroundStyleScale(["收缩压": AppPalette.red, "舒张压": AppPalette.sky])
                     .frame(height: 180)
                 } else {
-                    emptyHint
+                    emptyHint("waveform.path")
                 }
             } else if rangedMetrics.contains(where: { moreMetric.value($0) != nil }) {
                 Chart(rangedMetrics) { metric in
@@ -583,16 +576,14 @@ struct TrendsView: View {
                 }
                 .frame(height: 180)
             } else {
-                emptyHint
+                emptyHint("chart.xyaxis.line")
             }
         }
     }
 
-    private var emptyHint: some View {
-        Text("暂无数据")
-            .font(.subheadline)
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, minHeight: 80)
+    /// S4：卡级空态统一组件——图标沿用各卡语义、44pt 封顶，替换原 80pt 灰字占位。
+    private func emptyHint(_ icon: String) -> some View {
+        CardEmptyHint(icon: icon, text: "暂无数据")
     }
 
     private var sleepSegments: [SleepSegment] {
@@ -690,18 +681,20 @@ enum MoreMetric: String, CaseIterable, Identifiable {
         }
     }
 
+    /// 更多指标的图表线色（S3）：全部接 AppPalette 语义档，不再用系统 Material 色——
+    /// 深色模式下系统色会提亮到另一组值，与同屏 AppPalette 卡不同步。
     var color: Color {
         switch self {
-        case .weight: return .purple
-        case .bodyFat: return .pink
-        case .vo2Max: return .blue
-        case .walkingSpeed: return .teal
-        case .steadiness: return .green
-        case .daylight: return .orange
-        case .mindful: return .indigo
+        case .weight: return AppPalette.purple
+        case .bodyFat: return AppPalette.pink
+        case .vo2Max: return AppPalette.sky
+        case .walkingSpeed: return AppPalette.teal
+        case .steadiness: return AppPalette.green
+        case .daylight: return AppPalette.orange
+        case .mindful: return AppPalette.lav
         case .sleepMidpoint: return .gray
-        case .bloodPressure: return .red
-        case .glucose: return .brown
+        case .bloodPressure: return AppPalette.red
+        case .glucose: return AppPalette.coffee
         }
     }
 
@@ -746,7 +739,7 @@ private struct StressTrendGuideView: View {
                         "睡眠时段不会累积饮水、饮食、步数、运动、日照等数据。这些累计型指标按实际清醒 / 日光窗口的阶段目标评估，清晨的低数值不代表全天不足；建议看剩余时段还能做什么。"
                     )
                     VStack(alignment: .leading, spacing: 10) {
-                        AppSectionHeader(title: "常见问题", icon: "questionmark.circle.fill", tint: .blue)
+                        AppSectionHeader(title: "常见问题", icon: "questionmark.circle.fill", tint: AppPalette.sky)
                         FAQListView(topic: .stress)
                     }
                     .appCard()

@@ -335,7 +335,7 @@ struct StressInsightsCard: View {
                                 .fill(levelColor(reading.level))
                                 .frame(width: 10, height: 10)
                             Text(hrvText(reading))
-                                .font(AppType.display(20))
+                                .font(AppType.rounded(.title3))
                                 .contentTransition(.numericText())
                             Text(levelText(reading.level))
                                 .font(.subheadline.weight(.semibold))

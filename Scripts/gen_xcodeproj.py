@@ -46,8 +46,16 @@ WATCH_WIDGET_ENTITLEMENTS = "HealthyWatch/HealthyWatchWidget/HealthyWatchWidget.
 # 手表目录里的构建残留与旧工程文件不能进项目导航器。
 WATCH_SKIP_DIRS = ("build", "DerivedData")
 
+# iPhone 主屏小组件（O2）：主 App 的 WidgetKit 扩展，读 App Group 展示今日饮水、一键打卡。
+# 与手表小组件同模式：extension 产物以 .appex 嵌进主 App 的 PlugIns。
+WIDGET_TARGET_NAME = "HealthyWidget"
+WIDGET_BUNDLE_ID = "cn.rw.healthy.widget"
+WIDGET_ROOT = "HealthyWidget"
+WIDGET_INFO_PLIST = "HealthyWidget/Info.plist"
+WIDGET_ENTITLEMENTS = "HealthyWidget/HealthyWidget.entitlements"
+
 CONFIGURATIONS = ["Debug", "Release"]
-SCAN_ROOTS = ["Healthy", "HealthyTests", "Config", "Scripts"]
+SCAN_ROOTS = ["Healthy", "HealthyTests", "HealthyWidget", "Config", "Scripts"]
 
 APP_SOURCE_ROOT = "Healthy"
 TEST_SOURCE_ROOTS = ("HealthyTests",)
@@ -246,6 +254,20 @@ def main():
         lambda f, r: f.endswith(RESOURCE_SUFFIXES) and r.startswith(WATCH_APP_ROOT + os.sep),
     )
 
+    # iPhone 主屏小组件（O2）：源码在 HealthyWidget/ 下。
+    # WidgetWaterData（App Group 快照 + 打卡队列）是主 App / 测试 / 小组件三方共用的
+    # 共享层，按 WaterShared 同一模式追加进小组件 target 的编译列表。
+    widget_sources = collect_paths(
+        tree,
+        lambda f, r: f.endswith(SOURCE_SUFFIXES) and r.startswith(WIDGET_ROOT + os.sep),
+    )
+    shared_widget_source = "Healthy/Support/WidgetWaterData.swift"
+    if (
+        os.path.exists(os.path.join(PROJECT_ROOT, shared_widget_source))
+        and shared_widget_source not in widget_sources
+    ):
+        widget_sources.append(shared_widget_source)
+
     # 本地化显示名：英文系统下读取 en.lproj/InfoPlist.strings 覆盖 CFBundleDisplayName
     for dirpath, _, filenames in os.walk(os.path.join(PROJECT_ROOT, "Healthy")):
         if not os.path.basename(dirpath).endswith(".lproj"):
@@ -261,6 +283,7 @@ def main():
     assert test_sources, "没有扫描到测试源码"
     assert watch_sources, "没有扫描到手表 App 源码"
     assert watch_widget_sources, "没有扫描到手表小组件源码"
+    assert widget_sources, "没有扫描到 iPhone 小组件源码"
 
     products = [
         (PROJECT_NAME, "{0}.app".format(PROJECT_NAME), "wrapper.application"),
@@ -269,6 +292,11 @@ def main():
         (
             WATCH_WIDGET_TARGET_NAME,
             "{0}.appex".format(WATCH_WIDGET_TARGET_NAME),
+            "wrapper.app-extension",
+        ),
+        (
+            WIDGET_TARGET_NAME,
+            "{0}.appex".format(WIDGET_TARGET_NAME),
             "wrapper.app-extension",
         ),
     ]
@@ -281,12 +309,16 @@ def main():
         "test_target": oid("target:test"),
         "watch_target": oid("target:watch"),
         "watch_widget_target": oid("target:watch-widget"),
+        "widget_target": oid("target:widget"),
         "watch_embed_phase": oid("phase:embed-watch"),
         "watch_extension_phase": oid("phase:embed-watch-extension"),
+        "widget_embed_phase": oid("phase:embed-widget"),
         "watch_dependency": oid("dependency:watch"),
         "watch_widget_dependency": oid("dependency:watch-widget"),
+        "widget_dependency": oid("dependency:widget"),
         "watch_proxy": oid("proxy:watch"),
         "watch_widget_proxy": oid("proxy:watch-widget"),
+        "widget_proxy": oid("proxy:widget"),
     }
     for name, _, _ in products:
         ids["product_" + name] = oid("product:" + name)
@@ -300,6 +332,7 @@ def main():
         (TEST_TARGET_NAME, test_sources),
         (WATCH_TARGET_NAME, watch_sources),
         (WATCH_WIDGET_TARGET_NAME, watch_widget_sources),
+        (WIDGET_TARGET_NAME, widget_sources),
     ):
         for rel in sources:
             filename = os.path.basename(rel)
@@ -343,6 +376,15 @@ def main():
             ids["product_" + WATCH_WIDGET_TARGET_NAME],
         )
     )
+    # iPhone 小组件扩展嵌在主 App 的 PlugIns 里（dstSubfolderSpec 13）。
+    build_files.append(
+        "\t\t{0} /* {1}.appex in Embed Foundation Extensions */ = {{isa = PBXBuildFile; "
+        "fileRef = {2} /* {1}.appex */; settings = {{ATTRIBUTES = (RemoveHeadersOnCopy, ); }}; }};".format(
+            oid("buildfile:embed-widget"),
+            WIDGET_TARGET_NAME,
+            ids["product_" + WIDGET_TARGET_NAME],
+        )
+    )
     sections["PBXBuildFile"] = build_files
 
     # ---------- PBXFileReference ----------
@@ -371,7 +413,8 @@ def main():
     sections["PBXFileReference"] = file_refs
 
     # ---------- PBXContainerItemProxy / PBXTargetDependency ----------
-    # 依赖链：Healthy → HealthyWatch → HealthyWatchWidget，构建顺序与嵌入顺序一致。
+    # 依赖链：Healthy → HealthyWatch → HealthyWatchWidget，以及 Healthy → HealthyWidget。
+    # 构建顺序与嵌入顺序一致：HealthyWidget.appex 先于 watch appex 产出，供签名脚本沿用。
     sections["PBXContainerItemProxy"] = [
         "\t\t{0} /* PBXContainerItemProxy */ = {{\n"
         "\t\t\tisa = PBXContainerItemProxy;\n"
@@ -392,6 +435,16 @@ def main():
             ids["watch_widget_proxy"], ids["project"],
             ids["watch_widget_target"], WATCH_WIDGET_TARGET_NAME,
         ),
+        "\t\t{0} /* PBXContainerItemProxy */ = {{\n"
+        "\t\t\tisa = PBXContainerItemProxy;\n"
+        "\t\t\tcontainerPortal = {1} /* Project object */;\n"
+        "\t\t\tproxyType = 1;\n"
+        "\t\t\tremoteGlobalIDString = {2};\n"
+        "\t\t\tremoteInfo = {3};\n"
+        "\t\t}};".format(
+            ids["widget_proxy"], ids["project"],
+            ids["widget_target"], WIDGET_TARGET_NAME,
+        ),
     ]
     sections["PBXTargetDependency"] = [
         "\t\t{0} /* PBXTargetDependency */ = {{\n"
@@ -408,6 +461,14 @@ def main():
         "\t\t}};".format(
             ids["watch_widget_dependency"], ids["watch_widget_target"],
             WATCH_WIDGET_TARGET_NAME, ids["watch_widget_proxy"],
+        ),
+        "\t\t{0} /* PBXTargetDependency */ = {{\n"
+        "\t\t\tisa = PBXTargetDependency;\n"
+        "\t\t\ttarget = {1} /* {2} */;\n"
+        "\t\t\ttargetProxy = {3} /* PBXContainerItemProxy */;\n"
+        "\t\t}};".format(
+            ids["widget_dependency"], ids["widget_target"],
+            WIDGET_TARGET_NAME, ids["widget_proxy"],
         ),
     ]
 
@@ -442,11 +503,25 @@ def main():
             ids["watch_extension_phase"], oid("buildfile:embed-watch-extension"),
             WATCH_WIDGET_TARGET_NAME,
         ),
+        "\t\t{0} /* Embed Foundation Extensions */ = {{\n"
+        "\t\t\tisa = PBXCopyFilesBuildPhase;\n"
+        "\t\t\tbuildActionMask = 2147483647;\n"
+        "\t\t\tdstPath = \"\";\n"
+        "\t\t\tdstSubfolderSpec = 13;\n"
+        "\t\t\tfiles = (\n"
+        "\t\t\t\t{1} /* {2}.appex in Embed Foundation Extensions */,\n"
+        "\t\t\t);\n"
+        "\t\t\tname = \"Embed Foundation Extensions\";\n"
+        "\t\t\trunOnlyForDeploymentPostprocessing = 0;\n"
+        "\t\t}};".format(
+            ids["widget_embed_phase"], oid("buildfile:embed-widget"),
+            WIDGET_TARGET_NAME,
+        ),
     ]
 
     # ---------- PBXFrameworksBuildPhase ----------
     frameworks = []
-    for label in (PROJECT_NAME, TEST_TARGET_NAME, WATCH_TARGET_NAME, WATCH_WIDGET_TARGET_NAME):
+    for label in (PROJECT_NAME, TEST_TARGET_NAME, WATCH_TARGET_NAME, WATCH_WIDGET_TARGET_NAME, WIDGET_TARGET_NAME):
         pid = oid("phase:frameworks:" + label)
         ids["frameworks_" + label] = pid
         frameworks.append(
@@ -504,7 +579,7 @@ def main():
     # ---------- PBXNativeTarget ----------
     sources_phases = {}
     resources_phases = {}
-    for label in (PROJECT_NAME, TEST_TARGET_NAME, WATCH_TARGET_NAME, WATCH_WIDGET_TARGET_NAME):
+    for label in (PROJECT_NAME, TEST_TARGET_NAME, WATCH_TARGET_NAME, WATCH_WIDGET_TARGET_NAME, WIDGET_TARGET_NAME):
         sources_phases[label] = oid("phase:sources:" + label)
         resources_phases[label] = oid("phase:resources:" + label)
         ids["sources_" + label] = sources_phases[label]
@@ -572,8 +647,12 @@ def main():
                 (ids["frameworks_" + PROJECT_NAME], "Frameworks"),
                 (resources_phases[PROJECT_NAME], "Resources"),
                 (ids["watch_embed_phase"], "Embed Watch Content"),
+                (ids["widget_embed_phase"], "Embed Foundation Extensions"),
             ],
-            [(ids["watch_dependency"], "PBXTargetDependency")],
+            [
+                (ids["watch_dependency"], "PBXTargetDependency"),
+                (ids["widget_dependency"], "PBXTargetDependency"),
+            ],
         ),
         native_target_text(
             ids["test_target"], TEST_TARGET_NAME, "{0}.xctest".format(TEST_TARGET_NAME),
@@ -607,13 +686,24 @@ def main():
             ],
             [],
         ),
+        native_target_text(
+            ids["widget_target"], WIDGET_TARGET_NAME,
+            "{0}.appex".format(WIDGET_TARGET_NAME),
+            "com.apple.product-type.app-extension",
+            [
+                (sources_phases[WIDGET_TARGET_NAME], "Sources"),
+                (ids["frameworks_" + WIDGET_TARGET_NAME], "Frameworks"),
+                (resources_phases[WIDGET_TARGET_NAME], "Resources"),
+            ],
+            [],
+        ),
     ]
     sections["PBXNativeTarget"] = native_targets
 
     # ---------- PBXProject ----------
     target_attribute_lines = "".join(
         "\t\t\t\t\t{0} = {{ CreatedOnToolsVersion = 27.1; }};\n".format(ids[key])
-        for key in ("app_target", "test_target", "watch_target", "watch_widget_target")
+        for key in ("app_target", "test_target", "watch_target", "watch_widget_target", "widget_target")
     )
     project_target_lines = "".join(
         "\t\t\t\t{0} /* {1} */,\n".format(ids[key], name)
@@ -622,6 +712,7 @@ def main():
             ("test_target", TEST_TARGET_NAME),
             ("watch_target", WATCH_TARGET_NAME),
             ("watch_widget_target", WATCH_WIDGET_TARGET_NAME),
+            ("widget_target", WIDGET_TARGET_NAME),
         )
     )
     sections["PBXProject"] = [
@@ -666,6 +757,10 @@ def main():
         (oid("buildfile:{0}:{1}".format(WATCH_WIDGET_TARGET_NAME, rel)), os.path.basename(rel))
         for rel in watch_widget_sources
     ]
+    widget_pairs = [
+        (oid("buildfile:{0}:{1}".format(WIDGET_TARGET_NAME, rel)), os.path.basename(rel))
+        for rel in widget_sources
+    ]
     watch_res_pairs = [
         (oid("buildfile:watch-res:{0}".format(rel)), os.path.basename(rel))
         for rel in watch_resources
@@ -677,6 +772,7 @@ def main():
         resources_phase(resources_phases[TEST_TARGET_NAME], []),
         resources_phase(resources_phases[WATCH_TARGET_NAME], watch_res_pairs),
         resources_phase(resources_phases[WATCH_WIDGET_TARGET_NAME], []),
+        resources_phase(resources_phases[WIDGET_TARGET_NAME], []),
     ]
 
     # ---------- PBXSourcesBuildPhase ----------
@@ -685,6 +781,7 @@ def main():
         sources_phase(sources_phases[TEST_TARGET_NAME], test_pairs),
         sources_phase(sources_phases[WATCH_TARGET_NAME], watch_pairs),
         sources_phase(sources_phases[WATCH_WIDGET_TARGET_NAME], watch_widget_pairs),
+        sources_phase(sources_phases[WIDGET_TARGET_NAME], widget_pairs),
     ]
 
     # ---------- XCBuildConfiguration ----------
@@ -843,6 +940,28 @@ def main():
         "WATCHOS_DEPLOYMENT_TARGET": "11.0",
     }
 
+    # iPhone 主屏小组件：SDK / 设备族沿用 project 级的 iphoneos / 1，
+    # 其余照抄手表小组件的扩展配置（SKIP_INSTALL、嵌入 runpath 等）。
+    widget_common = {
+        "CODE_SIGN_ENTITLEMENTS": WIDGET_ENTITLEMENTS,
+        "CODE_SIGN_STYLE": "Automatic",
+        "CURRENT_PROJECT_VERSION": "1",
+        "DEVELOPMENT_TEAM": TEAM_ID,
+        "GENERATE_INFOPLIST_FILE": "NO",
+        "INFOPLIST_FILE": WIDGET_INFO_PLIST,
+        "LD_RUNPATH_SEARCH_PATHS": [
+            "$(inherited)",
+            "@executable_path/Frameworks",
+            "@executable_path/../../Frameworks",
+        ],
+        "MARKETING_VERSION": "1.0",
+        "PRODUCT_BUNDLE_IDENTIFIER": WIDGET_BUNDLE_ID,
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "SKIP_INSTALL": "YES",
+        "SWIFT_EMIT_LOC_STRINGS": "YES",
+        "SWIFT_VERSION": "6.0",
+    }
+
     configs = []
     for label in CONFIGURATIONS:
         settings = dict(project_release if label == "Release" else project_debug)
@@ -863,6 +982,7 @@ def main():
         (TEST_TARGET_NAME, test_common),
         (WATCH_TARGET_NAME, watch_common),
         (WATCH_WIDGET_TARGET_NAME, watch_widget_common),
+        (WIDGET_TARGET_NAME, widget_common),
     ):
         for label in CONFIGURATIONS:
             settings = dict(common)
@@ -899,7 +1019,7 @@ def main():
             [(oid("config:project:" + label), label) for label in CONFIGURATIONS],
         )
     ]
-    for target_name in (PROJECT_NAME, TEST_TARGET_NAME, WATCH_TARGET_NAME, WATCH_WIDGET_TARGET_NAME):
+    for target_name in (PROJECT_NAME, TEST_TARGET_NAME, WATCH_TARGET_NAME, WATCH_WIDGET_TARGET_NAME, WIDGET_TARGET_NAME):
         lists.append(
             config_list_fixed(
                 oid("configlist:target:" + target_name),
@@ -1010,6 +1130,43 @@ def main():
                 app=ids["app_target"], tests=ids["test_target"],
                 name=PROJECT_NAME, testName=TEST_TARGET_NAME,
                 watchApp=ids["watch_target"], watchName=WATCH_TARGET_NAME,
+            )
+        )
+
+    # O2：HealthyWidget 独立 scheme，供「只编译小组件扩展」的验证命令使用
+    #（xcodebuild -scheme HealthyWidget build）。
+    with open(os.path.join(schemes_dir, "{0}.xcscheme".format(WIDGET_TARGET_NAME)), "w", encoding="utf-8") as handle:
+        handle.write(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Scheme LastUpgradeVersion = "2710" version = "1.7">\n'
+            '   <BuildAction parallelizeBuildables = "YES" buildImplicitDependencies = "YES">\n'
+            "      <BuildActionEntries>\n"
+            "         <BuildActionEntry buildForTesting = \"YES\" buildForRunning = \"YES\" buildForProfiling = \"YES\" buildForArchiving = \"YES\" buildForAnalyzing = \"YES\">\n"
+            "            <BuildableReference BuildableIdentifier = \"primary\" BlueprintIdentifier = \"{widget}\" BuildableName = \"{widgetName}.appex\" BlueprintName = \"{widgetName}\" ReferencedContainer = \"container:{name}.xcodeproj\">\n"
+            "            </BuildableReference>\n"
+            "         </BuildActionEntry>\n"
+            "      </BuildActionEntries>\n"
+            "   </BuildAction>\n"
+            "   <LaunchAction buildConfiguration = \"Debug\" selectedDebuggerIdentifier = \"Xcode.DebuggerFoundation.Debugger.LLDB\" selectedLauncherIdentifier = \"Xcode.DebuggerFoundation.Launcher.LLDB\" launchStyle = \"0\" useCustomWorkingDirectory = \"NO\" ignoresPersistentStateOnLaunch = \"NO\" debugDocumentVersioning = \"YES\" debugServiceExtension = \"internal\" allowLocationSimulation = \"YES\">\n"
+            "      <BuildableProductRunnable runnableDebuggingMode = \"0\">\n"
+            "         <BuildableReference BuildableIdentifier = \"primary\" BlueprintIdentifier = \"{widget}\" BuildableName = \"{widgetName}.appex\" BlueprintName = \"{widgetName}\" ReferencedContainer = \"container:{name}.xcodeproj\">\n"
+            "         </BuildableReference>\n"
+            "      </BuildableProductRunnable>\n"
+            "   </LaunchAction>\n"
+            "   <ProfileAction buildConfiguration = \"Release\" shouldUseLaunchSchemeArgsEnv = \"YES\" savedToolIdentifier = \"\" useCustomWorkingDirectory = \"NO\" debugDocumentVersioning = \"YES\">\n"
+            "      <BuildableProductRunnable runnableDebuggingMode = \"0\">\n"
+            "         <BuildableReference BuildableIdentifier = \"primary\" BlueprintIdentifier = \"{widget}\" BuildableName = \"{widgetName}.appex\" BlueprintName = \"{widgetName}\" ReferencedContainer = \"container:{name}.xcodeproj\">\n"
+            "         </BuildableReference>\n"
+            "      </BuildableProductRunnable>\n"
+            "   </ProfileAction>\n"
+            "   <AnalyzeAction buildConfiguration = \"Debug\">\n"
+            "   </AnalyzeAction>\n"
+            "   <ArchiveAction buildConfiguration = \"Release\" revealArchiveInOrganizer = \"YES\">\n"
+            "   </ArchiveAction>\n"
+            "</Scheme>\n".format(
+                widget=ids["widget_target"],
+                widgetName=WIDGET_TARGET_NAME,
+                name=PROJECT_NAME,
             )
         )
 
